@@ -64,6 +64,10 @@ static int run_elf_exec(const char *image, size_t size)
 		printf_bochs("Failed to create process\n");
 		return -1;
 	}
+	// (nothing uses these yet)
+	cap_id caps[2] = { 0, 0 };
+	bool cc = create_cap(c, caps);
+	printf_bochs("cc = %s\t caps[0,1] = 0x%x,0x%x\n", cc ? "true" : "false", (unsigned)caps[0], (unsigned)caps[1]);
 	
 	for(unsigned int i = 0; i < ehdr->e_phnum; i++) {
 		const Elf32_Phdr *phdr = (const Elf32_Phdr *)(image + ehdr->e_phoff + ehdr->e_phentsize * i);
