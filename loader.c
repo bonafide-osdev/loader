@@ -8,7 +8,7 @@
 #include "stdio.h"
 #include "elf.h"
 #include "string.h"
-#include "malloc.h"
+#include "stdlib.h"
 #include "diag.h"
 #include "auth.h"
 
@@ -33,14 +33,14 @@ static int load_segment(cap_id c, const char *image, size_t size, const Elf32_Ph
 	}
 	char *data = balloc(total);
 	if(!data) {
-		printf_bochs("balloc failed\n");
+		debug_printf("balloc failed\n");
 		return -1;
 	}
 	memcpy(data, image + phdr->p_offset - offset, offset + phdr->p_filesz);
 	bool ok = process_map(c, phdr->p_vaddr - offset, (pointer)data, total);
 	bunalloc((pointer)data, total);
 	if(!ok) {
-		printf_bochs("process_map failed\n");
+		debug_printf("process_map failed\n");
 		return -1;
 	}
 	return 0;
@@ -64,7 +64,7 @@ static cap_id run_elf_exec(const char *image, size_t size)
 	
 	c = create_process(true, host, sizeof(host));
 	if(!c) {
-		printf_bochs("Failed to create process\n");
+		debug_printf("Failed to create process\n");
 		return 0;
 	}
 	for(unsigned int i = 0; i < ehdr->e_phnum; i++) {
@@ -80,16 +80,16 @@ static cap_id run_elf_exec(const char *image, size_t size)
 			break;
 		case PT_INTERP:
 		case PT_DYNAMIC:
-			printf_bochs("No support for dynamic sections\n");
+			debug_printf("No support for dynamic sections\n");
 			return 0;
 		default:
-			printf_bochs("Warning: unknown phdr type %i in phdr %u\n", (int)phdr->p_type, i);
+			debug_printf("Warning: unknown phdr type %i in phdr %u\n", (int)phdr->p_type, i);
 			break;
 		}
 	}
 	
 	if(!process_thread_create(c, ehdr->e_entry, 0x0)) {
-		printf_bochs("process_thread_create failed\n");
+		debug_printf("process_thread_create failed\n");
 		return 0;
 	}
 	return c;
@@ -135,10 +135,10 @@ void entry(void)
 	size_t mod_size;
 	
 	while(get_module_name(mod_count, name, sizeof(name), &mod_size)) { // we are finding and mapping the modules
-		printf_bochs("Module: %s\n", name);
+		debug_printf("Module: %s\n", name);
 		struct module *more = realloc(mods, sizeof(struct module) * (mod_count + 1));
 		if(!more) {
-			printf_bochs("No memory for it\n");
+			debug_printf("No memory for it\n");
 			break;
 		}
 		mods = more;
@@ -152,7 +152,7 @@ void entry(void)
 			data = NULL;
 		}
 		if(!data) {
-			printf_bochs("Couldn't map it\n");
+			debug_printf("Couldn't map it\n");
 		}
 		mod->data = data;
 		mod_count++;
@@ -166,13 +166,13 @@ void entry(void)
 		const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)mod->data;
 		if(mod->size >= sizeof(Elf32_Ehdr) && memcmp(ehdr->e_ident, "\177ELF", 4) == 0 && ehdr->e_type == ET_EXEC) {
 			/* Probably an executable, run run run! */
-			printf_bochs("loading %s\n", mod->name);
+			debug_printf("loading %s\n", mod->name);
 			mod->cap = run_elf_exec(mod->data, mod->size);
 			if(!mod->cap) {
-				printf_bochs("Couldn't load it\n");
+				debug_printf("Couldn't load it\n");
 			}
 		} else {
-			printf_bochs("%s: Not an elf\n", mod->name);
+			debug_printf("%s: Not an elf\n", mod->name);
 		}
 		bunalloc((pointer)mod->data, mod->size);
 		mod->data = NULL;
@@ -189,12 +189,12 @@ void entry(void)
 		// yay we have auth
 		for(size_t i = 0; i < mod_count; i++) {
 			if(mods[i].cap && strcmp("auth.bin", mods[i].name) != 0 && !add_service(auth_cap, &mods[i])) {
-				printf_bochs("Couldn't tell auth about %s\n", mods[i].name);
+				debug_printf("Couldn't tell auth about %s\n", mods[i].name);
 			}
 		}
 	} else {
-		printf_bochs("AUTH NOT FOUND\n");
+		debug_printf("AUTH NOT FOUND\n");
 	}
-	printf_bochs("SETUP FINISHED\n");
+	debug_printf("SETUP FINISHED\n");
 	while(1) ; // (it can't end or sleep yet)
 }
