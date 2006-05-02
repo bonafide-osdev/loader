@@ -196,5 +196,4 @@ void entry(void)
 		debug_printf("AUTH NOT FOUND\n");
 	}
 	debug_printf("SETUP FINISHED\n");
-	while(1) ; // (it can't end or sleep yet)
 }
