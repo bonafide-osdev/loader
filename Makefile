@@ -16,9 +16,9 @@ include $(BUILD_HELPERS)/Makefile.common
 
 LIBGCC := $(shell $(GCC) -print-libgcc-file-name)
 
-loader.elf: $(OBJECTS) $(STAGING)/lib/start.o $(STAGING)/lib/libuser.a user.ld
+loader.elf: $(OBJECTS) $(STAGING)/lib/start.o $(STAGING)/lib/libuser.a $(STAGING)/lib/libbfos.a user.ld
 	@echo Linking $(@)...
-	$(Q)$(LD) --no-warn-rwx-segments -T user.ld -o $(@) -Map $(@).map header.o $(STAGING)/lib/start.o loader.o $(STAGING)/lib/libuser.a $(LIBGCC)
+	$(Q)$(LD) --no-warn-rwx-segments -T user.ld -o $(@) -Map $(@).map header.o $(STAGING)/lib/start.o loader.o $(STAGING)/lib/libuser.a $(STAGING)/lib/libbfos.a $(LIBGCC)
 
 loader.bin: loader.elf
 	@echo Making $(@)...
