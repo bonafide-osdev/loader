@@ -4,12 +4,12 @@
 // is copyright 2006 Henry Harrington, ALL RIGHTS RESERVED
 // this code is covered by the BGL (BFOS Global License)
 
-#include "os.h"
+#include "os/os.h"
 #include "stdio.h"
-#include "elf.h"
+#include "extra/elf.h"
 #include "string.h"
 #include "stdlib.h"
-#include "diag.h"
+#include "extra/diag.h"
 #include "auth/auth.h"
 
 #define PAGE_SIZE 4096
