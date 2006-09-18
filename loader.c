@@ -107,7 +107,7 @@ static bool add_service(cap_id auth_cap, const struct module *mod)
 {
 	cap_id caps[2];
 	size_t nlength = strlen(mod->name);
-	size_t data_length = AUTH_ROUND(sizeof(auth_add_service) + nlength + 1);
+	size_t data_length = sizeof(auth_add_service) + nlength + 1;
 	auth_packet *ap = malloc(sizeof(auth_packet) + data_length);
 	if(!ap) {
 		return false;
@@ -120,8 +120,7 @@ static bool add_service(cap_id auth_cap, const struct module *mod)
 	aas->nlength = nlength;
 	strcpy(aas->name, mod->name);
 	if(create_cap(mod->cap, caps)) {
-		aas->cap = give_cap(auth_cap, caps[0]);
-		ok = aas->cap && ipc_reply(auth_cap, ap, sizeof(auth_packet) + data_length);
+		ok = ipc_reply(auth_cap, ap, sizeof(auth_packet) + data_length, caps, 1);
 	}
 	free(ap);
 	return ok;
