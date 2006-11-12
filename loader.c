@@ -1,5 +1,5 @@
 //              ---- loader.c ----
-// this source code (making up part the NPM kernel)
+// this source code (making up part of loader)
 // is copyright 2006 ScottNZ LTD, ALL RIGHTS RESERVED
 // is copyright 2006 Henry Harrington, ALL RIGHTS RESERVED
 // this code is covered by the BGL (BFOS Global License)
@@ -11,6 +11,7 @@
 #include "stdlib.h"
 #include "extra/diag.h"
 #include "auth/auth.h"
+#include "devmgr/devmgr.h"
 
 #define PAGE_SIZE 4096
 #define PAGE_ROUND(X) (((X) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
@@ -97,33 +98,94 @@ static cap_id run_elf_exec(const char *image, size_t size)
 
 struct module {
 	char name[24];
+	char type; // who to tell about it: 'a' is auth, 'd' is devmgr, and 0 is nobody
 	const char *data;
 	size_t size;
 	cap_id cap; // for its process, if it could be started
 };
 
-// Tell auth about a program, and give it a cap to talk to it with
-static bool add_service(cap_id auth_cap, const struct module *mod)
+// A module's name can have its type after it ("vfs.bin a")
+static void split_name(struct module *mod)
+{
+	char *space = strchr(mod->name, ' ');
+	mod->type = '\0';
+	if(space) {
+		*space = '\0';
+		mod->type = space[1];
+	}
+}
+
+// Send a packet, with a cap to talk to the program with
+static bool send_about(cap_id to, const struct module *mod, void *packet, size_t size)
 {
 	cap_id caps[2];
+	return create_cap(mod->cap, caps) && ipc_reply(to, packet, size, caps, 1);
+}
+
+// Tell auth about a program
+static bool add_service(cap_id auth_cap, const struct module *mod)
+{
 	size_t nlength = strlen(mod->name);
 	size_t data_length = sizeof(auth_add_service) + nlength + 1;
-	auth_packet *ap = malloc(sizeof(auth_packet) + data_length);
+	auth_packet *ap = calloc(1, sizeof(auth_packet) + data_length);
 	if(!ap) {
 		return false;
 	}
-	bool ok = false;
-	memset(ap, 0, sizeof(auth_packet) + data_length);
 	ap->type = AUTH_ADD_SERV;
 	ap->data_length = data_length;
 	auth_add_service *aas = (auth_add_service *)ap->data;
 	aas->nlength = nlength;
 	strcpy(aas->name, mod->name);
-	if(create_cap(mod->cap, caps)) {
-		ok = ipc_reply(auth_cap, ap, sizeof(auth_packet) + data_length, caps, 1);
-	}
+	bool ok = send_about(auth_cap, mod, ap, sizeof(auth_packet) + data_length);
 	free(ap);
 	return ok;
+}
+
+// Tell devmgr about a driver
+static bool add_driver(cap_id devmgr_cap, const struct module *mod)
+{
+	size_t nlength = strlen(mod->name);
+	size_t data_length = sizeof(devmgr_add_driver) + nlength + 1;
+	devmgr_packet *dp = calloc(1, sizeof(devmgr_packet) + data_length);
+	if(!dp) {
+		return false;
+	}
+	dp->type = DEVMGR_ADD_DRIVER;
+	dp->data_length = data_length;
+	devmgr_add_driver *dad = (devmgr_add_driver *)dp->data;
+	dad->driver = nlength;
+	strcpy(dad->name, mod->name);
+	bool ok = send_about(devmgr_cap, mod, dp, sizeof(devmgr_packet) + data_length);
+	free(dp);
+	return ok;
+}
+
+// A cap to talk to a program with (0 if it isn't running)
+static cap_id find_program(const struct module *mods, size_t mod_count, const char *name)
+{
+	for(size_t i = 0; i < mod_count; i++) {
+		cap_id caps[2];
+		if(mods[i].cap && strcmp(name, mods[i].name) == 0 && create_cap(mods[i].cap, caps)) {
+			return caps[0];
+		}
+	}
+	return 0;
+}
+
+// Tell someone about the programs of a type
+static void tell(const struct module *mods, size_t mod_count, const char *who, char type,
+	bool (*add)(cap_id, const struct module *))
+{
+	cap_id cap = find_program(mods, mod_count, who);
+	if(!cap) {
+		debug_printf("%s NOT FOUND\n", who);
+		return;
+	}
+	for(size_t i = 0; i < mod_count; i++) {
+		if(mods[i].cap && mods[i].type == type && !add(cap, &mods[i])) {
+			debug_printf("Couldn't tell %s about %s\n", who, mods[i].name);
+		}
+	}
 }
 
 void entry(void)
@@ -134,15 +196,16 @@ void entry(void)
 	size_t mod_size;
 	
 	while(get_module_name(mod_count, name, sizeof(name), &mod_size)) { // we are finding and mapping the modules
-		debug_printf("Module: %s\n", name);
 		struct module *more = realloc(mods, sizeof(struct module) * (mod_count + 1));
 		if(!more) {
-			debug_printf("No memory for it\n");
+			debug_printf("No memory for %s\n", name);
 			break;
 		}
 		mods = more;
 		struct module *mod = &mods[mod_count];
 		strcpy(mod->name, name);
+		split_name(mod);
+		debug_printf("Module: %s (%c)\n", mod->name, mod->type ? mod->type : '-');
 		mod->size = mod_size;
 		mod->cap = 0;
 		char *data = balloc(mod_size);
@@ -176,23 +239,8 @@ void entry(void)
 		bunalloc((pointer)mod->data, mod->size);
 		mod->data = NULL;
 	}
-	// now we find auth, and start talking to them
-	cap_id auth_cap = 0;
-	for(size_t i = 0; i < mod_count; i++) {
-		cap_id caps[2];
-		if(mods[i].cap && strcmp("auth.bin", mods[i].name) == 0 && create_cap(mods[i].cap, caps)) {
-			auth_cap = caps[0];
-		}
-	}
-	if(auth_cap) {
-		// yay we have auth
-		for(size_t i = 0; i < mod_count; i++) {
-			if(mods[i].cap && strcmp("auth.bin", mods[i].name) != 0 && !add_service(auth_cap, &mods[i])) {
-				debug_printf("Couldn't tell auth about %s\n", mods[i].name);
-			}
-		}
-	} else {
-		debug_printf("AUTH NOT FOUND\n");
-	}
+	// now we find auth and devmgr, and tell them what's there
+	tell(mods, mod_count, "auth.bin", 'a', add_service);
+	tell(mods, mod_count, "devmgr.bin", 'd', add_driver);
 	debug_printf("SETUP FINISHED\n");
 }
