@@ -16,8 +16,10 @@
 #define PAGE_SIZE 4096
 #define PAGE_ROUND(X) (((X) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
 
+#define NO_CAP ((cap_id){ CAP_ALL })
+
 #define CHECK(cond) do { if(!(cond)) { return -1; }} while(0) /* Like assert() but less fatal */
-#define CHECK0(cond) do { if(!(cond)) { return 0; }} while(0)
+#define CHECK0(cond) do { if(!(cond)) { return NO_CAP; }} while(0)
 
 // Give the process a copy of a segment, with its BSS (memory's 0 at first).
 // Its first page can have the end of the one before in it, which is before it
@@ -47,7 +49,7 @@ static int load_segment(cap_id c, const char *image, size_t size, const Elf32_Ph
 	return 0;
 }
 
-// Returns a cap for the process, or 0
+// Returns a cap for the process, or NO_CAP
 static cap_id run_elf_exec(const char *image, size_t size)
 {
 	const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)image;
@@ -64,9 +66,9 @@ static cap_id run_elf_exec(const char *image, size_t size)
 	CHECK0(ehdr->e_phoff <= size && (size_t)ehdr->e_phnum * ehdr->e_phentsize <= size - ehdr->e_phoff);
 	
 	c = create_process(true, host, sizeof(host));
-	if(!c) {
+	if(!c.id) {
 		debug_printf("Failed to create process\n");
-		return 0;
+		return NO_CAP;
 	}
 	for(unsigned int i = 0; i < ehdr->e_phnum; i++) {
 		const Elf32_Phdr *phdr = (const Elf32_Phdr *)(image + ehdr->e_phoff + ehdr->e_phentsize * i);
@@ -82,7 +84,7 @@ static cap_id run_elf_exec(const char *image, size_t size)
 		case PT_INTERP:
 		case PT_DYNAMIC:
 			debug_printf("No support for dynamic sections\n");
-			return 0;
+			return NO_CAP;
 		default:
 			debug_printf("Warning: unknown phdr type %i in phdr %u\n", (int)phdr->p_type, i);
 			break;
@@ -91,7 +93,7 @@ static cap_id run_elf_exec(const char *image, size_t size)
 	
 	if(!process_thread_create(c, ehdr->e_entry, 0x0)) {
 		debug_printf("process_thread_create failed\n");
-		return 0;
+		return NO_CAP;
 	}
 	return c;
 }
@@ -160,16 +162,16 @@ static bool add_driver(cap_id devmgr_cap, const struct module *mod)
 	return ok;
 }
 
-// A cap to talk to a program with (0 if it isn't running)
+// A cap to talk to a program with (NO_CAP if it isn't running)
 static cap_id find_program(const struct module *mods, size_t mod_count, const char *name)
 {
 	for(size_t i = 0; i < mod_count; i++) {
 		cap_id caps[2];
-		if(mods[i].cap && strcmp(name, mods[i].name) == 0 && create_cap(mods[i].cap, caps)) {
+		if(mods[i].cap.id && strcmp(name, mods[i].name) == 0 && create_cap(mods[i].cap, caps)) {
 			return caps[0];
 		}
 	}
-	return 0;
+	return NO_CAP;
 }
 
 // Tell someone about the programs of a type
@@ -177,12 +179,12 @@ static void tell(const struct module *mods, size_t mod_count, const char *who, c
 	bool (*add)(cap_id, const struct module *))
 {
 	cap_id cap = find_program(mods, mod_count, who);
-	if(!cap) {
+	if(!cap.id) {
 		debug_printf("%s NOT FOUND\n", who);
 		return;
 	}
 	for(size_t i = 0; i < mod_count; i++) {
-		if(mods[i].cap && mods[i].type == type && !add(cap, &mods[i])) {
+		if(mods[i].cap.id && mods[i].type == type && !add(cap, &mods[i])) {
 			debug_printf("Couldn't tell %s about %s\n", who, mods[i].name);
 		}
 	}
@@ -207,7 +209,7 @@ void entry(void)
 		split_name(mod);
 		debug_printf("Module: %s (%c)\n", mod->name, mod->type ? mod->type : '-');
 		mod->size = mod_size;
-		mod->cap = 0;
+		mod->cap = NO_CAP;
 		char *data = balloc(mod_size);
 		if(data && !map_module(mod_count, data, mod_size)) {
 			bunalloc((pointer)data, mod_size);
@@ -230,7 +232,7 @@ void entry(void)
 			/* Probably an executable, run run run! */
 			debug_printf("loading %s\n", mod->name);
 			mod->cap = run_elf_exec(mod->data, mod->size);
-			if(!mod->cap) {
+			if(!mod->cap.id) {
 				debug_printf("Couldn't load it\n");
 			}
 		} else {
