@@ -190,7 +190,7 @@ static void tell(const struct module *mods, size_t mod_count, const char *who, c
 	}
 }
 
-void entry(void)
+int main(void)
 {
 	struct module *mods = NULL;
 	size_t mod_count = 0;
@@ -245,4 +245,5 @@ void entry(void)
 	tell(mods, mod_count, "auth.bin", 'a', add_service);
 	tell(mods, mod_count, "devmgr.bin", 'd', add_driver);
 	debug_printf("SETUP FINISHED\n");
+	return 0;
 }
