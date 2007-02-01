@@ -4,7 +4,7 @@
 // is copyright 2006 Henry Harrington, ALL RIGHTS RESERVED
 // this code is covered by the BGL (BFOS Global License)
 
-#include "os/os.h"
+#include "sys/os.h"
 #include "stdio.h"
 #include "extra/elf.h"
 #include "string.h"
