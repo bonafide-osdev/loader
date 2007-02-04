@@ -49,8 +49,8 @@ static int load_segment(cap_id c, const char *image, size_t size, const Elf32_Ph
 	return 0;
 }
 
-// Returns a cap for the process, or NO_CAP
-static cap_id run_elf_exec(const char *image, size_t size)
+// Make a process for a program, which isn't started. Returns a cap for it, or NO_CAP
+static cap_id load_elf_exec(const char *image, size_t size)
 {
 	const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)image;
 	char host[] = "localhost";
@@ -90,11 +90,6 @@ static cap_id run_elf_exec(const char *image, size_t size)
 			break;
 		}
 	}
-	
-	if(!process_thread_create(c, ehdr->e_entry, 0x0)) {
-		debug_printf("process_thread_create failed\n");
-		return NO_CAP;
-	}
 	return c;
 }
 
@@ -103,7 +98,8 @@ struct module {
 	char type; // who to tell about it: 'a' is auth, 'd' is devmgr, and 0 is nobody
 	const char *data;
 	size_t size;
-	cap_id cap; // for its process, if it could be started
+	cap_id cap; // for its process, if it could be loaded
+	pointer entry; // where it starts
 };
 
 // A module's name can have its type after it ("vfs.bin a")
@@ -162,7 +158,7 @@ static bool add_driver(cap_id devmgr_cap, const struct module *mod)
 	return ok;
 }
 
-// A cap to talk to a program with (NO_CAP if it isn't running)
+// A cap to talk to a program with (NO_CAP if it isn't there)
 static cap_id find_program(const struct module *mods, size_t mod_count, const char *name)
 {
 	for(size_t i = 0; i < mod_count; i++) {
@@ -231,7 +227,8 @@ int main(void)
 		if(mod->size >= sizeof(Elf32_Ehdr) && memcmp(ehdr->e_ident, "\177ELF", 4) == 0 && ehdr->e_type == ET_EXEC) {
 			/* Probably an executable, run run run! */
 			debug_printf("loading %s\n", mod->name);
-			mod->cap = run_elf_exec(mod->data, mod->size);
+			mod->cap = load_elf_exec(mod->data, mod->size);
+			mod->entry = ehdr->e_entry;
 			if(!mod->cap.id) {
 				debug_printf("Couldn't load it\n");
 			}
@@ -245,5 +242,11 @@ int main(void)
 	tell(mods, mod_count, "auth.bin", 'a', add_service);
 	tell(mods, mod_count, "devmgr.bin", 'd', add_driver);
 	debug_printf("SETUP FINISHED\n");
+	// (not until now, so that a program can't end before it's been talked about)
+	for(size_t i = 0; i < mod_count; i++) {
+		if(mods[i].cap.id && !process_thread_create(mods[i].cap, mods[i].entry, 0x0)) {
+			debug_printf("Couldn't start %s\n", mods[i].name);
+		}
+	}
 	return 0;
 }
