@@ -142,20 +142,10 @@ static bool add_service(cap_id auth_cap, const struct module *mod)
 // Tell devmgr about a driver
 static bool add_driver(cap_id devmgr_cap, const struct module *mod)
 {
-	size_t nlength = strlen(mod->name);
-	size_t data_length = sizeof(devmgr_add_driver) + nlength + 1;
-	devmgr_packet *dp = calloc(1, sizeof(devmgr_packet) + data_length);
-	if(!dp) {
-		return false;
-	}
-	dp->type = DEVMGR_ADD_DRIVER;
-	dp->data_length = data_length;
-	devmgr_add_driver *dad = (devmgr_add_driver *)dp->data;
-	dad->driver = nlength;
-	strcpy(dad->name, mod->name);
-	bool ok = send_about(devmgr_cap, mod, dp, sizeof(devmgr_packet) + data_length);
-	free(dp);
-	return ok;
+	devmgr_add_driver dad = { .header = { DEVMGR_ADD_DRIVER, sizeof(dad) - sizeof(dad.header) } };
+	_Static_assert(sizeof(dad.name) >= sizeof(mod->name), "a name might not fit");
+	strcpy(dad.name, mod->name);
+	return send_about(devmgr_cap, mod, &dad, sizeof(dad));
 }
 
 // A cap to talk to a program with (NO_CAP if it isn't there)
