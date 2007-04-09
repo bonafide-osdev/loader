@@ -10,15 +10,16 @@ INSTALL_BINS = loader.bin
 INSTALL_LIBS =
 INSTALL_HEADERS =
 
-CFLAGS += -I$(STAGING)/include
+CFLAGS += $(LIBC_CFLAGS)
 
 include $(BUILD_HELPERS)/Makefile.common
 
-LIBGCC := $(shell $(GCC) -print-libgcc-file-name)
+# (each can need the others)
+LIBS := $(STAGING)/lib/libuser.a $(STAGING)/lib/libc.a $(shell $(GCC) -print-libgcc-file-name)
 
-loader.elf: $(OBJECTS) $(STAGING)/lib/start.o $(STAGING)/lib/libuser.a user.ld
+loader.elf: $(OBJECTS) $(STAGING)/lib/start.o $(LIBS) user.ld
 	@echo Linking $(@)...
-	$(Q)$(LD) --no-warn-rwx-segments -T user.ld -o $(@) -Map $(@).map header.o $(STAGING)/lib/start.o loader.o $(STAGING)/lib/libuser.a $(LIBGCC)
+	$(Q)$(LD) --no-warn-rwx-segments -T user.ld -o $(@) -Map $(@).map header.o $(STAGING)/lib/start.o loader.o --start-group $(LIBS) --end-group
 
 loader.bin: loader.elf
 	@echo Making $(@)...

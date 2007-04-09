@@ -36,14 +36,14 @@ static int load_segment(cap_id c, const char *image, size_t size, const Elf32_Ph
 	}
 	char *data = balloc(total);
 	if(!data) {
-		debug_printf("balloc failed\n");
+		printf("balloc failed\n");
 		return -1;
 	}
 	memcpy(data, image + phdr->p_offset - offset, offset + phdr->p_filesz);
 	bool ok = process_map(c, phdr->p_vaddr - offset, (pointer)data, total);
 	bunalloc((pointer)data, total);
 	if(!ok) {
-		debug_printf("process_map failed\n");
+		printf("process_map failed\n");
 		return -1;
 	}
 	return 0;
@@ -67,7 +67,7 @@ static cap_id load_elf_exec(const char *image, size_t size)
 	
 	c = create_process(true, host, sizeof(host));
 	if(!c.id) {
-		debug_printf("Failed to create process\n");
+		printf("Failed to create process\n");
 		return NO_CAP;
 	}
 	for(unsigned int i = 0; i < ehdr->e_phnum; i++) {
@@ -83,10 +83,10 @@ static cap_id load_elf_exec(const char *image, size_t size)
 			break;
 		case PT_INTERP:
 		case PT_DYNAMIC:
-			debug_printf("No support for dynamic sections\n");
+			printf("No support for dynamic sections\n");
 			return NO_CAP;
 		default:
-			debug_printf("Warning: unknown phdr type %i in phdr %u\n", (int)phdr->p_type, i);
+			printf("Warning: unknown phdr type %i in phdr %u\n", (int)phdr->p_type, i);
 			break;
 		}
 	}
@@ -166,12 +166,12 @@ static void tell(const struct module *mods, size_t mod_count, const char *who, c
 {
 	cap_id cap = find_program(mods, mod_count, who);
 	if(!cap.id) {
-		debug_printf("%s NOT FOUND\n", who);
+		printf("%s NOT FOUND\n", who);
 		return;
 	}
 	for(size_t i = 0; i < mod_count; i++) {
 		if(mods[i].cap.id && mods[i].type == type && !add(cap, &mods[i])) {
-			debug_printf("Couldn't tell %s about %s\n", who, mods[i].name);
+			printf("Couldn't tell %s about %s\n", who, mods[i].name);
 		}
 	}
 }
@@ -186,14 +186,14 @@ int main(void)
 	while(get_module_name(mod_count, name, sizeof(name), &mod_size)) { // we are finding and mapping the modules
 		struct module *more = realloc(mods, sizeof(struct module) * (mod_count + 1));
 		if(!more) {
-			debug_printf("No memory for %s\n", name);
+			printf("No memory for %s\n", name);
 			break;
 		}
 		mods = more;
 		struct module *mod = &mods[mod_count];
 		strcpy(mod->name, name);
 		split_name(mod);
-		debug_printf("Module: %s (%c)\n", mod->name, mod->type ? mod->type : '-');
+		printf("Module: %s (%c)\n", mod->name, mod->type ? mod->type : '-');
 		mod->size = mod_size;
 		mod->cap = NO_CAP;
 		char *data = balloc(mod_size);
@@ -202,7 +202,7 @@ int main(void)
 			data = NULL;
 		}
 		if(!data) {
-			debug_printf("Couldn't map it\n");
+			printf("Couldn't map it\n");
 		}
 		mod->data = data;
 		mod_count++;
@@ -216,14 +216,14 @@ int main(void)
 		const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)mod->data;
 		if(mod->size >= sizeof(Elf32_Ehdr) && memcmp(ehdr->e_ident, "\177ELF", 4) == 0 && ehdr->e_type == ET_EXEC) {
 			/* Probably an executable, run run run! */
-			debug_printf("loading %s\n", mod->name);
+			printf("loading %s\n", mod->name);
 			mod->cap = load_elf_exec(mod->data, mod->size);
 			mod->entry = ehdr->e_entry;
 			if(!mod->cap.id) {
-				debug_printf("Couldn't load it\n");
+				printf("Couldn't load it\n");
 			}
 		} else {
-			debug_printf("%s: Not an elf\n", mod->name);
+			printf("%s: Not an elf\n", mod->name);
 		}
 		bunalloc((pointer)mod->data, mod->size);
 		mod->data = NULL;
@@ -231,11 +231,11 @@ int main(void)
 	// now we find auth and devmgr, and tell them what's there
 	tell(mods, mod_count, "auth.bin", 'a', add_service);
 	tell(mods, mod_count, "devmgr.bin", 'd', add_driver);
-	debug_printf("SETUP FINISHED\n");
+	printf("SETUP FINISHED\n");
 	// (not until now, so that a program can't end before it's been talked about)
 	for(size_t i = 0; i < mod_count; i++) {
 		if(mods[i].cap.id && !process_thread_create(mods[i].cap, mods[i].entry, 0x0)) {
-			debug_printf("Couldn't start %s\n", mods[i].name);
+			printf("Couldn't start %s\n", mods[i].name);
 		}
 	}
 	return 0;
