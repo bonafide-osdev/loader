@@ -1,11 +1,20 @@
+; (what's an address is as big as one: on AMD64, the magic has room after it)
+%ifidn __OUTPUT_FORMAT__, elf64
+%define address dq
+%else
+%define address dd
+%endif
 dd 0x12345678 ;		# Magic
+%ifidn __OUTPUT_FORMAT__, elf64
+dd 0
+%endif
 extern __executable_start
-dd __executable_start ;	# Load address
+address __executable_start ;	# Load address
 extern _edata
-dd _edata ;		# Text/data end
+address _edata ;		# Text/data end
 extern __bss_start
-dd __bss_start ;	# BSS start
+address __bss_start ;	# BSS start
 extern _end
-dd _end		;	# BSS end
+address _end		;	# BSS end
 extern _start
-dd _start	;	# Entry point
+address _start	;	# Entry point

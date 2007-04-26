@@ -14,7 +14,7 @@
 #include "devmgr/devmgr.h"
 
 #define PAGE_SIZE 4096
-#define PAGE_ROUND(X) (((X) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
+#define PAGE_ROUND(X) (((X) + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1))
 
 #define NO_CAP ((cap_id){ CAP_ALL })
 
@@ -24,7 +24,7 @@
 // Give the process a copy of a segment, with its BSS (memory's 0 at first).
 // Its first page can have the end of the one before in it, which is before it
 // in the file too
-static int load_segment(cap_id c, const char *image, size_t size, const Elf32_Phdr *phdr)
+static int load_segment(cap_id c, const char *image, size_t size, const Elf_Phdr *phdr)
 {
 	size_t offset = phdr->p_vaddr % PAGE_SIZE;
 	size_t total = PAGE_ROUND(offset + phdr->p_memsz);
@@ -52,17 +52,17 @@ static int load_segment(cap_id c, const char *image, size_t size, const Elf32_Ph
 // Make a process for a program, which isn't started. Returns a cap for it, or NO_CAP
 static cap_id load_elf_exec(const char *image, size_t size)
 {
-	const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)image;
+	const Elf_Ehdr *ehdr = (const Elf_Ehdr *)image;
 	char host[] = "localhost";
 	cap_id c;
 	
-	CHECK0((ehdr->e_ident[EI_CLASS] == ELFCLASS32)	&& /* Bits */
+	CHECK0((ehdr->e_ident[EI_CLASS] == ELFCLASS_OURS)	&& /* Bits */
 	      (ehdr->e_ident[EI_DATA] == ELFDATA2LSB)	&& /* Endianess */
 	      (ehdr->e_ident[EI_VERSION] == EV_CURRENT)	&& /* Version */
-	      (ehdr->e_machine == EM_386)		&& /* Architecture TODO: other archs? */
+	      (ehdr->e_machine == EM_OURS)		&& /* Architecture */
 	      (ehdr->e_type == ET_EXEC)			&& /* Type */
 	      (ehdr->e_version == EV_CURRENT));		   /* Version (again...) */
-	CHECK0(ehdr->e_phentsize >= sizeof(Elf32_Phdr));
+	CHECK0(ehdr->e_phentsize >= sizeof(Elf_Phdr));
 	CHECK0(ehdr->e_phoff <= size && (size_t)ehdr->e_phnum * ehdr->e_phentsize <= size - ehdr->e_phoff);
 	
 	c = create_process(true, host, sizeof(host));
@@ -71,7 +71,7 @@ static cap_id load_elf_exec(const char *image, size_t size)
 		return NO_CAP;
 	}
 	for(unsigned int i = 0; i < ehdr->e_phnum; i++) {
-		const Elf32_Phdr *phdr = (const Elf32_Phdr *)(image + ehdr->e_phoff + ehdr->e_phentsize * i);
+		const Elf_Phdr *phdr = (const Elf_Phdr *)(image + ehdr->e_phoff + ehdr->e_phentsize * i);
 		switch(phdr->p_type) {
 		case PT_NULL:
 		case PT_GNU_STACK:
@@ -213,8 +213,8 @@ int main(void)
 		if(!mod->data) {
 			continue;
 		}
-		const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)mod->data;
-		if(mod->size >= sizeof(Elf32_Ehdr) && memcmp(ehdr->e_ident, "\177ELF", 4) == 0 && ehdr->e_type == ET_EXEC) {
+		const Elf_Ehdr *ehdr = (const Elf_Ehdr *)mod->data;
+		if(mod->size >= sizeof(Elf_Ehdr) && memcmp(ehdr->e_ident, "\177ELF", 4) == 0 && ehdr->e_type == ET_EXEC) {
 			/* Probably an executable, run run run! */
 			printf("loading %s\n", mod->name);
 			mod->cap = load_elf_exec(mod->data, mod->size);
