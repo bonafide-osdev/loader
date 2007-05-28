@@ -231,6 +231,13 @@ int main(void)
 	// now we find auth and devmgr, and tell them what's there
 	tell(mods, mod_count, "auth.bin", 'a', add_service);
 	tell(mods, mod_count, "devmgr.bin", 'd', add_driver);
+	// ping talks to pong, if they're both there
+	cap_id ping = find_program(mods, mod_count, "ping.bin");
+	cap_id pong = find_program(mods, mod_count, "pong.bin");
+	char hello = 0; // (there has to be something in a message)
+	if(ping.id && pong.id && !ipc_reply(ping, &hello, sizeof(hello), &pong, 1)) {
+		printf("Couldn't give pong to ping\n");
+	}
 	printf("SETUP FINISHED\n");
 	// (not until now, so that a program can't end before it's been talked about)
 	for(size_t i = 0; i < mod_count; i++) {
