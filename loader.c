@@ -123,17 +123,14 @@ static bool send_about(cap_id to, const struct module *mod, void *packet, size_t
 // Tell auth about a program
 static bool add_service(cap_id auth_cap, const struct module *mod)
 {
-	size_t nlength = strlen(mod->name);
-	size_t data_length = sizeof(auth_add_service) + nlength + 1;
+	size_t data_length = strcspn(mod->name, "."); // ("vfs.bin" is just "vfs")
 	auth_packet *ap = calloc(1, sizeof(auth_packet) + data_length);
 	if(!ap) {
 		return false;
 	}
 	ap->type = AUTH_ADD_SERV;
 	ap->data_length = data_length;
-	auth_add_service *aas = (auth_add_service *)ap->data;
-	aas->nlength = nlength;
-	strcpy(aas->name, mod->name);
+	memcpy(ap->data, mod->name, data_length);
 	bool ok = send_about(auth_cap, mod, ap, sizeof(auth_packet) + data_length);
 	free(ap);
 	return ok;
