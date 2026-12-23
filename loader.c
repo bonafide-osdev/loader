@@ -13,89 +13,76 @@
 #include "auth/auth.h"
 #include "devmgr/devmgr.h"
 
-#define PAGE_SIZE 4096
-#define PAGE_ROUND(X) (((X) + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1))
+#include "loader.h"
 
-#define NO_CAP ((cap_id){ CAP_ALL })
-
-#define CHECK(cond) do { if(!(cond)) { return -1; }} while(0) /* Like assert() but less fatal */
-#define CHECK0(cond) do { if(!(cond)) { return NO_CAP; }} while(0)
-
-// Give the process a copy of a segment, with its BSS (memory's 0 at first).
-// Its first page can have the end of the one before in it, which is before it
-// in the file too
-static int load_segment(cap_id c, const char *image, size_t size, const Elf_Phdr *phdr)
-{
-	size_t offset = phdr->p_vaddr % PAGE_SIZE;
-	size_t total = PAGE_ROUND(offset + phdr->p_memsz);
-	CHECK(phdr->p_offset <= size && phdr->p_filesz <= size - phdr->p_offset);
-	CHECK(phdr->p_filesz <= phdr->p_memsz && phdr->p_memsz <= total);
-	CHECK(phdr->p_offset >= offset && phdr->p_offset % PAGE_SIZE == offset);
-	if(total == 0) {
-		return 0;
+// Get the libraries that a program (the first object) needs, and what they need
+static bool find_libraries(struct object *objects, size_t *count){
+	for(size_t i = 0; i < *count; i++){
+		for(size_t d = 0; d < objects[i].dynamics; d++){
+			if(objects[i].dynamic[d].d_tag != DT_NEEDED){
+				continue;
+			}
+			const char *name = object_string(&objects[i], objects[i].dynamic[d].d_val);
+			bool have = false;
+			for(size_t j = 1; j < *count && !have; j++){
+				have = (strcmp(objects[j].name, name) == 0);
+			}
+			if(have){
+				continue;
+			}
+			const struct object *library = library_find(name);
+			if(library == NULL || *count == MAX_OBJECTS){
+				printf("%s: it needs %s, which %s\n", objects[i].name, name, library ? "is one too many" : "isn't here");
+				return false;
+			}
+			objects[(*count)++] = *library;
+		}
 	}
-	char *data = balloc(total);
-	if(!data) {
-		printf("balloc failed\n");
-		return -1;
-	}
-	memcpy(data, image + phdr->p_offset - offset, offset + phdr->p_filesz);
-	bool ok = process_map(c, phdr->p_vaddr - offset, (pointer)data, total);
-	bunalloc((pointer)data, total);
-	if(!ok) {
-		printf("process_map failed\n");
-		return -1;
-	}
-	return 0;
+	return true;
 }
 
-// Make a process for a program, which isn't started. Returns a cap for it, or NO_CAP
-static cap_id load_elf_exec(const char *image, size_t size)
-{
-	const Elf_Ehdr *ehdr = (const Elf_Ehdr *)image;
+// Make a process of a program and its libraries
+static cap_id make_process(const struct object *objects, size_t count){
 	char host[] = "localhost";
-	cap_id c;
-	
-	CHECK0((ehdr->e_ident[EI_CLASS] == ELFCLASS_OURS)	&& /* Bits */
-	      (ehdr->e_ident[EI_DATA] == ELFDATA2LSB)	&& /* Endianess */
-	      (ehdr->e_ident[EI_VERSION] == EV_CURRENT)	&& /* Version */
-	      (ehdr->e_machine == EM_OURS)		&& /* Architecture */
-	      (ehdr->e_type == ET_EXEC)			&& /* Type */
-	      (ehdr->e_version == EV_CURRENT));		   /* Version (again...) */
-	CHECK0(ehdr->e_phentsize >= sizeof(Elf_Phdr));
-	CHECK0(ehdr->e_phoff <= size && (size_t)ehdr->e_phnum * ehdr->e_phentsize <= size - ehdr->e_phoff);
-	
-	c = create_process(true, host, sizeof(host));
-	if(!c.id) {
+	cap_id c = create_process(true, host, sizeof(host));
+	if(!c.id){
 		printf("Failed to create process\n");
 		return NO_CAP;
 	}
-	for(unsigned int i = 0; i < ehdr->e_phnum; i++) {
-		const Elf_Phdr *phdr = (const Elf_Phdr *)(image + ehdr->e_phoff + ehdr->e_phentsize * i);
-		switch(phdr->p_type) {
-		case PT_NULL:
-		case PT_GNU_STACK:
-		case PT_NOTE:
-		case PT_PHDR:
-			break;
-		case PT_LOAD:
-			CHECK0(load_segment(c, image, size, phdr) == 0);
-			break;
-		case PT_INTERP:
-		case PT_DYNAMIC:
-			printf("No support for dynamic sections\n");
-			return NO_CAP;
-		default:
-			printf("Warning: unknown phdr type %i in phdr %u\n", (int)phdr->p_type, i);
-			break;
+	for(size_t i = 0; i < count; i++){
+		for(size_t j = 0; j < objects[i].segments; j++){
+			const struct segment *s = &objects[i].segment[j];
+			if(!process_map(c, objects[i].base + s->start, (pointer)s->data, s->size)){
+				printf("process_map failed\n");
+				cap_destroy(c);
+				return NO_CAP;
+			}
 		}
+	}
+	return c;
+}
+
+// Make a process for a program, which isn't started. Returns a cap for it, or NO_CAP
+static cap_id load_elf_exec(const char *name, const char *image, size_t size){
+	static struct object objects[MAX_OBJECTS];
+	size_t count = 1;
+	if(!object_init(&objects[0], name, image, size, ET_EXEC) || !find_libraries(objects, &count)){
+		return NO_CAP;
+	}
+	bool ok = true;
+	for(size_t i = 0; i < count && ok; i++){
+		ok = object_load(&objects[i]);
+	}
+	cap_id c = (ok && link_objects(objects, count)) ? make_process(objects, count) : NO_CAP;
+	for(size_t i = 0; i < count; i++){
+		object_unload(&objects[i]);
 	}
 	return c;
 }
 
 struct module {
 	char name[24];
-	char type; // who to tell about it: 'a' is auth, 'd' is devmgr, and 0 is nobody
+	char type; // who to tell about it: 'a' is auth, 'd' is devmgr, 's' is for a shared library, and 0 is nobody
 	const char *data;
 	size_t size;
 	cap_id cap; // for its process, if it could be loaded
@@ -204,17 +191,24 @@ int main(void)
 		mod->data = data;
 		mod_count++;
 	}
+	// The libraries, which the programs need. (Their files stay here for that)
+	for(size_t i = 0; i < mod_count; i++) {
+		struct module *mod = &mods[i];
+		if(mod->data && mod->type == 's' && library_add(mod->name, mod->data, mod->size)) {
+			printf("%s is a library\n", mod->name);
+		}
+	}
 	/* Looking for runnable processes (ET_EXEC) */
 	for(size_t i = 0; i < mod_count; i++) { // now load em
 		struct module *mod = &mods[i];
-		if(!mod->data) {
+		if(!mod->data || mod->type == 's') {
 			continue;
 		}
 		const Elf_Ehdr *ehdr = (const Elf_Ehdr *)mod->data;
 		if(mod->size >= sizeof(Elf_Ehdr) && memcmp(ehdr->e_ident, "\177ELF", 4) == 0 && ehdr->e_type == ET_EXEC) {
 			/* Probably an executable, run run run! */
 			printf("loading %s\n", mod->name);
-			mod->cap = load_elf_exec(mod->data, mod->size);
+			mod->cap = load_elf_exec(mod->name, mod->data, mod->size);
 			mod->entry = ehdr->e_entry;
 			if(!mod->cap.id) {
 				printf("Couldn't load it\n");

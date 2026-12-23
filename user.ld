@@ -20,6 +20,9 @@ SECTIONS
     __CTOR_LIST__ = .; *(.init_array*) *(.ctors*) __CTOR_END__ = .;
     __DTOR_LIST__ = .; *(.fini_array*) *(.dtors*) __DTOR_END__ = .;
     *(.data*)
+    /* (libc's position independent. Before edata, as start.s clears what's after it) */
+    *(.got.plt*)
+    *(.got*)
   }
   _edata = .; PROVIDE (edata = .);
   . = ALIGN(0x20000);
