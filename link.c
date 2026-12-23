@@ -136,3 +136,55 @@ bool link_objects(struct object *objects, size_t count){
 	}
 	return ok;
 }
+
+static bool needs(const struct object *o, const struct object *library){
+	for(size_t d = 0; d < o->dynamics; d++){
+		if(o->dynamic[d].d_tag == DT_NEEDED && strcmp(object_string(o, o->dynamic[d].d_val), library->name) == 0){
+			return true;
+		}
+	}
+	return false;
+}
+
+bool add_functions(const struct object *objects, size_t count){
+	const struct object *from = NULL;
+	const Elf_Sym *symbol = find_symbol(objects, 0, count, "__libraries", false, &from);
+	struct __library *list = NULL;
+	if(symbol != NULL && symbol->st_size == sizeof(struct __library) * __MAX_LIBRARIES){
+		list = (struct __library *)object_memory(from, symbol->st_value, symbol->st_size, NULL);
+	}
+	bool done[MAX_OBJECTS] = { true }; // (the program calls its own)
+	size_t used = 0;
+	for(size_t left = count - 1; left > 0; left--){
+		// The next is one that doesn't need any of the others. If they all do, they
+		// need each other, and it's any of them
+		size_t next = 0;
+		bool ready = false;
+		for(size_t i = 1; i < count && !ready; i++){
+			if(done[i]){
+				continue;
+			}
+			next = i;
+			ready = true;
+			for(size_t j = 1; j < count && ready; j++){
+				ready = done[j] || j == i || !needs(&objects[i], &objects[j]);
+			}
+		}
+		done[next] = true;
+		const struct object *o = &objects[next];
+		if(o->functions[0].count == 0 && o->functions[1].count == 0){
+			continue;
+		}
+		if(list == NULL || used == __MAX_LIBRARIES){
+			printf("%s: there's nowhere to put %s's constructors\n", objects[0].name, o->name);
+			return false;
+		}
+		list[used++] = (struct __library){
+			.constructors = (const __library_function *)(o->base + o->functions[0].list),
+			.constructor_count = o->functions[0].count,
+			.destructors = (const __library_function *)(o->base + o->functions[1].list),
+			.destructor_count = o->functions[1].count,
+		};
+	}
+	return true;
+}

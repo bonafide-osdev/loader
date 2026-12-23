@@ -55,9 +55,12 @@ static bool read_dynamic(struct object *o, const Elf_Phdr *phdr){
 			case DT_RELOCSZ: sizes[0] = value; break;
 			case DT_JMPREL: relocs[1] = value; break;
 			case DT_PLTRELSZ: sizes[1] = value; break;
-			case DT_INIT:
-			case DT_INIT_ARRAY:
-				CHECK(false, "constructors in libraries aren't supported");
+			case DT_INIT_ARRAY: o->functions[0].list = value; break;
+			case DT_INIT_ARRAYSZ: o->functions[0].count = value / sizeof(pointer); break;
+			case DT_FINI_ARRAY: o->functions[1].list = value; break;
+			case DT_FINI_ARRAYSZ: o->functions[1].count = value / sizeof(pointer); break;
+			case DT_INIT: // (gcc hasn't used this for a long time)
+				CHECK(false, "it has an old type of constructor");
 		}
 	}
 	o->strings = in_file(o, strings, o->strings_size);
