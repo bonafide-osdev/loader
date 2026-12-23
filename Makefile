@@ -1,6 +1,6 @@
 # The program the kernel starts, which starts the others: it's linked its own
 # way, as the kernel reads its header (header.s) rather than ELF's
-C_CODE = loader.c
+C_CODE = loader.c object.c libraries.c link.c
 ASM_CODE = header.s
 CLEAN = loader.elf loader.elf.map
 
@@ -19,7 +19,7 @@ LIBS := $(STAGING)/lib/libuser.a $(STAGING)/lib/libc.a $(shell $(GCC) -print-lib
 
 loader.elf: $(OBJECTS) $(STAGING)/lib/start.o $(LIBS) user.ld
 	@echo Linking $(@)...
-	$(Q)$(LD) --no-warn-rwx-segments -T user.ld -o $(@) -Map $(@).map header.o $(STAGING)/lib/start.o loader.o --start-group $(LIBS) --end-group
+	$(Q)$(LD) --no-warn-rwx-segments -T user.ld -o $(@) -Map $(@).map header.o $(STAGING)/lib/start.o $(C_OBJS) --start-group $(LIBS) --end-group
 
 loader.bin: loader.elf
 	@echo Making $(@)...
