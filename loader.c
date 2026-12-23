@@ -73,7 +73,7 @@ static cap_id load_elf_exec(const char *name, const char *image, size_t size){
 	for(size_t i = 0; i < count && ok; i++){
 		ok = object_load(&objects[i]);
 	}
-	cap_id c = (ok && link_objects(objects, count)) ? make_process(objects, count) : NO_CAP;
+	cap_id c = (ok && link_objects(objects, count) && add_functions(objects, count)) ? make_process(objects, count) : NO_CAP;
 	for(size_t i = 0; i < count; i++){
 		object_unload(&objects[i]);
 	}

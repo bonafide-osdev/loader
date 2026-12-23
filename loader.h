@@ -9,6 +9,7 @@
 
 #include "sys/os.h"
 #include "extra/elf.h"
+#include "extra/libraries.h"
 
 #define PAGE_SIZE 4096
 #define PAGE_ROUND(X) (((X) + PAGE_SIZE - 1) & ~(pointer)(PAGE_SIZE - 1))
@@ -44,6 +45,11 @@ struct object {
 		const Elf_Reloc *list;
 		size_t count;
 	} relocs[2];
+	// A library's constructors [0] and destructors [1]
+	struct {
+		pointer list;
+		size_t count;
+	} functions[2];
 };
 
 // object.c: find out what's in a file. false: it can't be used (and it's said why)
@@ -63,5 +69,7 @@ const struct object *library_find(const char *name);
 
 // link.c: fill in the addresses in a program (which is first) and its libraries
 bool link_objects(struct object *objects, size_t count);
+// Tell a program which constructors and destructors its libraries have, after that
+bool add_functions(const struct object *objects, size_t count);
 
 #endif
