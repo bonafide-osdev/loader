@@ -10,6 +10,7 @@
 #include "string.h"
 #include "stdlib.h"
 #include "extra/diag.h"
+#include "extra/program_io.h"
 #include "auth/auth.h"
 #include "loader/start.h"
 #include "vfs/file.h"
@@ -52,8 +53,9 @@ static cap_id make_process(const struct object *objects, size_t count){
 }
 
 // Make a process for a program, which isn't started. Returns a cap for it, or NO_CAP. path is where
-// it is, if that's on a disk, and user: can they have libraries on disks ?
-static cap_id load_elf_exec(const char *name, const char *image, size_t size, const char *path, bool user){
+// it is, if that's on a disk, and user: can they have libraries on disks ? end gets the first address
+// after all of it
+static cap_id load_elf_exec(const char *name, const char *image, size_t size, const char *path, bool user, pointer *end){
 	static struct object objects[MAX_OBJECTS];
 	size_t count = 1;
 	if(!object_init(&objects[0], name, image, size, ET_EXEC)){
@@ -64,7 +66,13 @@ static cap_id load_elf_exec(const char *name, const char *image, size_t size, co
 		ok = object_load(&objects[i]);
 	}
 	cap_id c = (ok && link_objects(objects, count) && add_functions(objects, count)) ? make_process(objects, count) : NO_CAP;
+	*end = 0;
 	for(size_t i = 0; i < count; i++){
+		for(size_t j = 0; j < objects[i].segments; j++){
+			const struct segment *s = &objects[i].segment[j];
+			const pointer last = objects[i].base + s->start + s->size;
+			if(last > *end) *end = last;
+		}
 		object_unload(&objects[i]);
 	}
 	return c;
@@ -189,11 +197,51 @@ static struct client *find_client(cap_id cap)
 	return NULL;
 }
 
-// Start a program for a user, from its file. (path: where that is, if it's on a disk)
-static bool start_file(cap_id auth_cap, const char *name, const char *data, size_t size, const char *path, u32 user)
+// What a program's given when it starts
+struct arguments {
+	const char *text; // (each is ended by a 0)
+	size_t length;
+	size_t count;
+};
+
+// Put its arguments in a process, at this address: see extra/program_io.h. connection is its cap for whoever
+// started it, or 0
+static bool give_arguments(cap_id process, pointer where, const struct arguments *a, u32 connection)
 {
+	const size_t numbers = 1 + a->count + 1 + 1 + 2 + 2;
+	const size_t size = PAGE_ROUND(numbers * sizeof(pointer) + a->length);
+	pointer *block = balloc(size);
+	if(!block) {
+		return false;
+	}
+	pointer *next = block, text = where + numbers * sizeof(pointer);
+	memcpy(block + numbers, a->text, a->length);
+	*next++ = a->count;
+	for(size_t i = 0, at = 0; i < a->count; i++) {
+		*next++ = text + at;
+		at += strlen(a->text + at) + 1;
+	}
+	*next++ = 0;
+	*next++ = 0; // (there's no environment)
+	if(connection != 0) {
+		*next++ = PROGRAM_CONNECTION;
+		*next++ = connection;
+	}
+	*next++ = 0;
+	*next++ = 0;
+	bool ok = process_map(process, where, (pointer)block, size);
+	bunalloc((pointer)block, size);
+	return ok;
+}
+
+// Start a program for a user, from its file. (path: where that is, if it's on a disk.) If ours isn't NULL,
+// it gets a cap for the program, which can be given to whoever asked
+static bool start_file(cap_id auth_cap, const char *name, const char *data, size_t size, const char *path, u32 user,
+	const struct arguments *arguments, cap_id *ours)
+{
+	pointer end;
 	const Elf_Ehdr *ehdr = (const Elf_Ehdr *)data;
-	struct module mod = { .cap = load_elf_exec(name, data, size, path, true) };
+	struct module mod = { .cap = load_elf_exec(name, data, size, path, true, &end) };
 	if(!mod.cap.id) {
 		return false;
 	}
@@ -202,13 +250,22 @@ static bool start_file(cap_id auth_cap, const char *name, const char *data, size
 		auth_add_program program;
 	} add = { { AUTH_ADD_PROGRAM, sizeof(add.program) }, { user } };
 	// (auth has to know whose it is before it can say anything)
-	bool ok = send_about(auth_cap, &mod, &add, sizeof(add)) && process_thread_create(mod.cap, ehdr->e_entry, 0x0);
+	cap_id caps[2] = { NO_CAP, NO_CAP };
+	const pointer block = end + PAGE_SIZE; // (with a page between them that isn't there)
+	bool ok = (ours == NULL || create_cap(mod.cap, caps)) && give_arguments(mod.cap, block, arguments, caps[1].id)
+		&& send_about(auth_cap, &mod, &add, sizeof(add)) && process_thread_create(mod.cap, ehdr->e_entry, block);
+	if(ok && ours != NULL) {
+		*ours = caps[0];
+	} else if(caps[0].id) {
+		cap_destroy(caps[0]);
+	}
 	cap_destroy(mod.cap); // (it lasts as long as its threads)
 	return ok;
 }
 
 // Start one of the optional programs, or one from a disk
-static bool start(const struct module *mods, size_t mod_count, cap_id auth_cap, const char *name, u32 user)
+static bool start(const struct module *mods, size_t mod_count, cap_id auth_cap, const char *name, u32 user,
+	const struct arguments *arguments, cap_id *ours)
 {
 	const size_t length = strlen(name);
 	vfs_for_user(user); // (the paths of the program, and its libraries, are theirs)
@@ -216,7 +273,7 @@ static bool start(const struct module *mods, size_t mod_count, cap_id auth_cap, 
 		const struct module *mod = &mods[i];
 		if(mod->type == 'o' && mod->data && strncmp(mod->name, name, length) == 0
 		   && (mod->name[length] == '\0' || strcmp(mod->name + length, ".bin") == 0)) {
-			return start_file(auth_cap, mod->name, mod->data, mod->size, NULL, user);
+			return start_file(auth_cap, mod->name, mod->data, mod->size, NULL, user, arguments, ours);
 		}
 	}
 	size_t size;
@@ -224,9 +281,22 @@ static bool start(const struct module *mods, size_t mod_count, cap_id auth_cap, 
 	if(!data) {
 		return false;
 	}
-	bool ok = start_file(auth_cap, name, data, size, name, user);
+	bool ok = start_file(auth_cap, name, data, size, name, user, arguments, ours);
 	bunalloc((pointer)data, size);
 	return ok;
+}
+
+// Are the arguments what they say they are ?
+static bool check_arguments(const loader_start *start, size_t size)
+{
+	size_t count = 0;
+	if(size < sizeof(*start) || start->length != size - sizeof(*start) || start->length > LOADER_ARGUMENTS_MAX) {
+		return false;
+	}
+	for(size_t i = 0; i < start->length; i++) {
+		count += (start->arguments[i] == '\0');
+	}
+	return count == start->count && (start->length == 0 || start->arguments[start->length - 1] == '\0');
 }
 
 // Start programs for whoever asks
@@ -242,6 +312,7 @@ static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 			auth_packet header;
 			char client[sizeof(auth_packet) + sizeof(auth_service_cap)];
 			loader_start start;
+			char space[sizeof(loader_start) + LOADER_ARGUMENTS_MAX];
 		} p;
 		cap_id from = { CAP_ALL }, cap = { 0 };
 		size_t size = ipc_recv(&from, &p, sizeof(p), &cap, 1, true);
@@ -260,13 +331,20 @@ static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 				memcpy(&asc, p.header.data, sizeof(asc));
 				add_client(asc.cap, asc.user);
 			}
-		} else if(client != NULL && size == sizeof(p.start) && p.header.type == LOADER_START) {
+		} else if(client != NULL && size >= sizeof(p.header) && p.header.type == LOADER_START && check_arguments(&p.start, size)) {
 			p.start.name[sizeof(p.start.name) - 1] = '\0';
 			// The console and so on can say who it's for: they've no user of their own
 			u32 user = (client->user != 0) ? client->user : p.start.user;
-			p.start.ok = user != 0 && start(mods, mod_count, auth_cap, p.start.name, user);
+			struct arguments a = { p.start.arguments, p.start.length, p.start.count };
+			if(a.count == 0) {
+				a = (struct arguments){ p.start.name, strlen(p.start.name) + 1, 1 };
+			}
+			cap_id ours = NO_CAP;
+			p.start.ok = user != 0 && start(mods, mod_count, auth_cap, p.start.name, user, &a, p.start.connect ? &ours : NULL);
+			p.start.data_length = sizeof(p.start) - sizeof(auth_packet);
 			printf("LOADER: %s '%s' for user %u\n", p.start.ok ? "started" : "couldn't start", p.start.name, (unsigned)user);
-			if(!ipc_reply(from, &p, sizeof(p.start), NULL, 0)) {
+			if(!ipc_reply(from, &p, sizeof(p.start), &ours, ours.id ? 1 : 0)) {
+				if(ours.id) cap_destroy(ours);
 				printf("LOADER: couldn't answer\n");
 			}
 		} else {
@@ -327,7 +405,8 @@ int main(void)
 		if(mod->size >= sizeof(Elf_Ehdr) && memcmp(ehdr->e_ident, "\177ELF", 4) == 0 && ehdr->e_type == ET_EXEC) {
 			/* Probably an executable, run run run! */
 			printf("loading %s\n", mod->name);
-			mod->cap = load_elf_exec(mod->name, mod->data, mod->size, NULL, false);
+			pointer end; // (they aren't given anything)
+			mod->cap = load_elf_exec(mod->name, mod->data, mod->size, NULL, false, &end);
 			mod->entry = ehdr->e_entry;
 			if(!mod->cap.id) {
 				printf("Couldn't load it\n");
