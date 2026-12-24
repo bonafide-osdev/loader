@@ -235,7 +235,7 @@ static bool give_arguments(cap_id process, pointer where, const struct arguments
 }
 
 // Start a program for a user, from its file. (path: where that is, if it's on a disk.) If ours isn't NULL,
-// it gets a cap for the program, which can be given to whoever asked
+// it gets a cap for the program, and then its process, which can be given to whoever asked
 static bool start_file(cap_id auth_cap, const char *name, const char *data, size_t size, const char *path, u32 user,
 	const struct arguments *arguments, cap_id *ours)
 {
@@ -255,8 +255,11 @@ static bool start_file(cap_id auth_cap, const char *name, const char *data, size
 	bool ok = (ours == NULL || create_cap(mod.cap, caps)) && give_arguments(mod.cap, block, arguments, caps[1].id)
 		&& send_about(auth_cap, &mod, &add, sizeof(add)) && process_thread_create(mod.cap, ehdr->e_entry, block);
 	if(ok && ours != NULL) {
-		*ours = caps[0];
-	} else if(caps[0].id) {
+		ours[0] = caps[0];
+		ours[1] = mod.cap;
+		return true;
+	}
+	if(caps[0].id) {
 		cap_destroy(caps[0]);
 	}
 	cap_destroy(mod.cap); // (it lasts as long as its threads)
@@ -339,12 +342,15 @@ static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 			if(a.count == 0) {
 				a = (struct arguments){ p.start.name, strlen(p.start.name) + 1, 1 };
 			}
-			cap_id ours = NO_CAP;
-			p.start.ok = user != 0 && start(mods, mod_count, auth_cap, p.start.name, user, &a, p.start.connect ? &ours : NULL);
+			cap_id ours[2] = { NO_CAP, NO_CAP };
+			p.start.ok = user != 0 && start(mods, mod_count, auth_cap, p.start.name, user, &a, p.start.connect ? ours : NULL);
 			p.start.data_length = sizeof(p.start) - sizeof(auth_packet);
 			printf("LOADER: %s '%s' for user %u\n", p.start.ok ? "started" : "couldn't start", p.start.name, (unsigned)user);
-			if(!ipc_reply(from, &p, sizeof(p.start), &ours, ours.id ? 1 : 0)) {
-				if(ours.id) cap_destroy(ours);
+			if(!ipc_reply(from, &p, sizeof(p.start), ours, ours[0].id ? 2 : 0)) {
+				if(ours[0].id) {
+					cap_destroy(ours[0]);
+					cap_destroy(ours[1]);
+				}
 				printf("LOADER: couldn't answer\n");
 			}
 		} else {
