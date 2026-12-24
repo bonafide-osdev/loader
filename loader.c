@@ -17,6 +17,18 @@
 
 #include "loader.h"
 
+// Can a program write to any of the pages that this segment is in ? (It can share its first or last one with
+// another)
+static bool writable(const struct object *o, const struct segment *s){
+	for(size_t i = 0; i < o->segments; i++){
+		const struct segment *other = &o->segment[i];
+		if((other->phdr->p_flags & PF_W) && other->start < s->start + s->size && s->start < other->start + other->size){
+			return true;
+		}
+	}
+	return false;
+}
+
 // Make a process of a program and its libraries
 static cap_id make_process(const struct object *objects, size_t count){
 	char host[] = "localhost";
@@ -28,7 +40,8 @@ static cap_id make_process(const struct object *objects, size_t count){
 	for(size_t i = 0; i < count; i++){
 		for(size_t j = 0; j < objects[i].segments; j++){
 			const struct segment *s = &objects[i].segment[j];
-			if(!process_map(c, objects[i].base + s->start, (pointer)s->data, s->size)){
+			bool (*map)(cap_id, pointer, pointer, size_t) = writable(&objects[i], s) ? process_map : process_map_read_only;
+			if(!map(c, objects[i].base + s->start, (pointer)s->data, s->size)){
 				printf("process_map failed\n");
 				cap_destroy(c);
 				return NO_CAP;
