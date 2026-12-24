@@ -17,7 +17,7 @@
 #define NO_CAP ((cap_id){ CAP_ALL })
 
 #define MAX_SEGMENTS 8
-#define FILE_MAX (16 * 1024 * 1024) // the biggest one that we'll load from a disk
+#define FILE_MAX (128 * 1024 * 1024) // the biggest one that we'll load from a disk (a C++ compiler is 29 MB)
 #define MAX_OBJECTS 16 // (a program, and the libraries that it uses)
 
 // A program or a library
