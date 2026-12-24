@@ -35,6 +35,7 @@ static bool add_segment(struct object *o, const Elf_Phdr *phdr){
 	struct segment *s = &o->segment[o->segments++];
 	s->start = phdr->p_vaddr - offset;
 	s->size = PAGE_ROUND(offset + phdr->p_memsz);
+	CHECK(s->start + s->size > s->start, "a segment has a bad address");
 	s->phdr = phdr;
 	return true;
 }
@@ -61,13 +62,17 @@ static bool read_dynamic(struct object *o, const Elf_Phdr *phdr){
 			case DT_FINI_ARRAYSZ: o->functions[1].count = value / sizeof(pointer); break;
 			case DT_INIT: // (gcc hasn't used this for a long time)
 				CHECK(false, "it has an old type of constructor");
+			case DT_OTHER_RELOC:
+			case DT_RELR:
+				CHECK(false, "it has a type of relocation that we can't do");
 		}
 	}
 	o->strings = in_file(o, strings, o->strings_size);
 	CHECK(o->strings != NULL && o->strings_size > 0 && o->strings[o->strings_size - 1] == '\0', "it has no strings");
 	// (the number of buckets and symbols, the buckets, and the next symbol for each one)
 	o->hash = (const u32 *)in_file(o, hash, 2 * sizeof(u32));
-	CHECK(o->hash != NULL && o->hash[0] != 0
+	// (none of these can be more than the file has room for, so the sizes below fit)
+	CHECK(o->hash != NULL && o->hash[0] != 0 && o->hash[0] <= o->size / sizeof(u32) && o->hash[1] <= o->size / sizeof(Elf_Sym)
 		&& in_file(o, hash, (2 + (size_t)o->hash[0] + o->hash[1]) * sizeof(u32)) != NULL, "it has no hash table");
 	o->symbol_count = o->hash[1];
 	o->symbols = (const Elf_Sym *)in_file(o, symbols, o->symbol_count * sizeof(Elf_Sym));
@@ -101,6 +106,9 @@ bool object_init(struct object *o, const char *name, const char *image, size_t s
 			case PT_GNU_STACK:
 			case PT_NOTE:
 			case PT_PHDR:
+			case PT_GNU_EH_FRAME:
+			case PT_GNU_RELRO:
+			case PT_GNU_PROPERTY:
 				break;
 			case PT_LOAD:
 				if(!add_segment(o, phdr)) return false;
@@ -108,6 +116,10 @@ bool object_init(struct object *o, const char *name, const char *image, size_t s
 			case PT_DYNAMIC:
 				dynamic = phdr;
 				break;
+			case PT_INTERP:
+				CHECK(false, "it isn't for BFOS");
+			case PT_TLS:
+				CHECK(false, "it has variables for each thread, which we can't do");
 			default:
 				printf("Warning: unknown phdr type %i in phdr %u\n", (int)phdr->p_type, i);
 				break;
@@ -156,5 +168,9 @@ void object_unload(struct object *o){
 			bunalloc((pointer)s->data, s->size);
 			s->data = NULL;
 		}
+	}
+	if(o->loaded){
+		bunalloc((pointer)o->image, o->size);
+		o->loaded = false;
 	}
 }

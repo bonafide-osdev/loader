@@ -17,32 +17,6 @@
 
 #include "loader.h"
 
-// Get the libraries that a program (the first object) needs, and what they need
-static bool find_libraries(struct object *objects, size_t *count){
-	for(size_t i = 0; i < *count; i++){
-		for(size_t d = 0; d < objects[i].dynamics; d++){
-			if(objects[i].dynamic[d].d_tag != DT_NEEDED){
-				continue;
-			}
-			const char *name = object_string(&objects[i], objects[i].dynamic[d].d_val);
-			bool have = false;
-			for(size_t j = 1; j < *count && !have; j++){
-				have = (strcmp(objects[j].name, name) == 0);
-			}
-			if(have){
-				continue;
-			}
-			const struct object *library = library_find(name);
-			if(library == NULL || *count == MAX_OBJECTS){
-				printf("%s: it needs %s, which %s\n", objects[i].name, name, library ? "is one too many" : "isn't here");
-				return false;
-			}
-			objects[(*count)++] = *library;
-		}
-	}
-	return true;
-}
-
 // Make a process of a program and its libraries
 static cap_id make_process(const struct object *objects, size_t count){
 	char host[] = "localhost";
@@ -64,14 +38,15 @@ static cap_id make_process(const struct object *objects, size_t count){
 	return c;
 }
 
-// Make a process for a program, which isn't started. Returns a cap for it, or NO_CAP
-static cap_id load_elf_exec(const char *name, const char *image, size_t size){
+// Make a process for a program, which isn't started. Returns a cap for it, or NO_CAP. path is where
+// it is, if that's on a disk, and user: can they have libraries on disks ?
+static cap_id load_elf_exec(const char *name, const char *image, size_t size, const char *path, bool user){
 	static struct object objects[MAX_OBJECTS];
 	size_t count = 1;
-	if(!object_init(&objects[0], name, image, size, ET_EXEC) || !find_libraries(objects, &count)){
+	if(!object_init(&objects[0], name, image, size, ET_EXEC)){
 		return NO_CAP;
 	}
-	bool ok = true;
+	bool ok = libraries_find(objects, &count, path, user);
 	for(size_t i = 0; i < count && ok; i++){
 		ok = object_load(&objects[i]);
 	}
@@ -107,7 +82,14 @@ static void split_name(struct module *mod)
 static bool send_about(cap_id to, const struct module *mod, void *packet, size_t size)
 {
 	cap_id caps[2];
-	return create_cap(mod->cap, caps) && ipc_reply(to, packet, size, caps, 1);
+	if(!create_cap(mod->cap, caps)) {
+		return false;
+	}
+	bool ok = ipc_reply(to, packet, size, caps, 1);
+	if(!ok) {
+		cap_destroy(caps[0]);
+	}
+	return ok;
 }
 
 // Tell auth about a program
@@ -194,11 +176,11 @@ static struct client *find_client(cap_id cap)
 	return NULL;
 }
 
-// Start a program for a user, from its file
-static bool start_file(cap_id auth_cap, const char *name, const char *data, size_t size, u32 user)
+// Start a program for a user, from its file. (path: where that is, if it's on a disk)
+static bool start_file(cap_id auth_cap, const char *name, const char *data, size_t size, const char *path, u32 user)
 {
 	const Elf_Ehdr *ehdr = (const Elf_Ehdr *)data;
-	struct module mod = { .cap = load_elf_exec(name, data, size) };
+	struct module mod = { .cap = load_elf_exec(name, data, size, path, true) };
 	if(!mod.cap.id) {
 		return false;
 	}
@@ -212,26 +194,24 @@ static bool start_file(cap_id auth_cap, const char *name, const char *data, size
 	return ok;
 }
 
-#define PROGRAM_MAX (16 * 1024 * 1024)
-
 // Start one of the optional programs, or one from a disk
 static bool start(const struct module *mods, size_t mod_count, cap_id auth_cap, const char *name, u32 user)
 {
 	const size_t length = strlen(name);
+	vfs_for_user(user); // (the paths of the program, and its libraries, are theirs)
 	for(size_t i = 0; i < mod_count; i++) {
 		const struct module *mod = &mods[i];
 		if(mod->type == 'o' && mod->data && strncmp(mod->name, name, length) == 0
 		   && (mod->name[length] == '\0' || strcmp(mod->name + length, ".bin") == 0)) {
-			return start_file(auth_cap, mod->name, mod->data, mod->size, user);
+			return start_file(auth_cap, mod->name, mod->data, mod->size, NULL, user);
 		}
 	}
 	size_t size;
-	vfs_for_user(user); // (it's their path)
-	char *data = (length > 0) ? vfs_load(name, &size, PROGRAM_MAX) : NULL;
+	char *data = (length > 0) ? vfs_load(name, &size, FILE_MAX) : NULL;
 	if(!data) {
 		return false;
 	}
-	bool ok = start_file(auth_cap, name, data, size, user);
+	bool ok = start_file(auth_cap, name, data, size, name, user);
 	bunalloc((pointer)data, size);
 	return ok;
 }
@@ -254,8 +234,11 @@ static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 		size_t size = ipc_recv(&from, &p, sizeof(p), &cap, 1, true);
 		struct client *client = find_client(from);
 		if(size == 0) {
-			if(client != NULL) { // (it's gone)
+			if(client != NULL) {
 				*client = clients[--client_count];
+			}
+			if(from.id != CAP_ALL) {
+				cap_destroy(from); // (it's gone, but its cap is ours to free)
 			}
 			yield(); // (NPM's doesn't wait)
 		} else if(from.id == auth_cap.id) {
@@ -331,7 +314,7 @@ int main(void)
 		if(mod->size >= sizeof(Elf_Ehdr) && memcmp(ehdr->e_ident, "\177ELF", 4) == 0 && ehdr->e_type == ET_EXEC) {
 			/* Probably an executable, run run run! */
 			printf("loading %s\n", mod->name);
-			mod->cap = load_elf_exec(mod->name, mod->data, mod->size);
+			mod->cap = load_elf_exec(mod->name, mod->data, mod->size, NULL, false);
 			mod->entry = ehdr->e_entry;
 			if(!mod->cap.id) {
 				printf("Couldn't load it\n");

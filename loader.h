@@ -17,6 +17,7 @@
 #define NO_CAP ((cap_id){ CAP_ALL })
 
 #define MAX_SEGMENTS 8
+#define FILE_MAX (16 * 1024 * 1024) // the biggest one that we'll load from a disk
 #define MAX_OBJECTS 16 // (a program, and the libraries that it uses)
 
 // A program or a library
@@ -24,6 +25,7 @@ struct object {
 	const char *name;
 	const char *image; // the file
 	size_t size;
+	bool loaded; // was it loaded only for this program ? (So it's freed with it)
 	pointer base; // what's added to its addresses (0 for a program)
 	struct segment {
 		pointer start; // where its first page goes
@@ -59,13 +61,16 @@ char *object_memory(const struct object *o, pointer address, size_t size, bool *
 const char *object_string(const struct object *o, size_t offset);
 // Get memory for the segments that don't have any yet, and put what's in the file there
 bool object_load(struct object *o);
-// Free what isn't shared
+// Free what's only for this program
 void object_unload(struct object *o);
 
 // libraries.c
+// One that's on the CD: it's the same for every program
 bool library_add(const char *name, const char *image, size_t size);
-// The library with a name, which hasn't got its own data yet
-const struct object *library_find(const char *name);
+// Get the libraries that a program (the first object) needs, and what they need. They haven't got
+// their own data yet. Those that aren't on the CD can be beside the program, which is at path (NULL:
+// it isn't on a disk), or on the user's :lib: mount point (disks: do they have any ?)
+bool libraries_find(struct object *objects, size_t *count, const char *path, bool disks);
 
 // link.c: fill in the addresses in a program (which is first) and its libraries
 bool link_objects(struct object *objects, size_t count);
