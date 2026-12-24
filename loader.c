@@ -12,6 +12,7 @@
 #include "extra/diag.h"
 #include "auth/auth.h"
 #include "loader/start.h"
+#include "vfs/file.h"
 #include "devmgr/devmgr.h"
 
 #include "loader.h"
@@ -193,37 +194,56 @@ static struct client *find_client(cap_id cap)
 	return NULL;
 }
 
-// Start one of the optional programs, for a user
+// Start a program for a user, from its file
+static bool start_file(cap_id auth_cap, const char *name, const char *data, size_t size, u32 user)
+{
+	const Elf_Ehdr *ehdr = (const Elf_Ehdr *)data;
+	struct module mod = { .cap = load_elf_exec(name, data, size) };
+	if(!mod.cap.id) {
+		return false;
+	}
+	struct {
+		auth_packet header;
+		auth_add_program program;
+	} add = { { AUTH_ADD_PROGRAM, sizeof(add.program) }, { user } };
+	// (auth has to know whose it is before it can say anything)
+	bool ok = send_about(auth_cap, &mod, &add, sizeof(add)) && process_thread_create(mod.cap, ehdr->e_entry, 0x0);
+	cap_destroy(mod.cap); // (it lasts as long as its threads)
+	return ok;
+}
+
+#define PROGRAM_MAX (16 * 1024 * 1024)
+
+// Start one of the optional programs, or one from a disk
 static bool start(const struct module *mods, size_t mod_count, cap_id auth_cap, const char *name, u32 user)
 {
 	const size_t length = strlen(name);
 	for(size_t i = 0; i < mod_count; i++) {
-		struct module mod = mods[i];
-		if(mod.type != 'o' || !mod.data || strncmp(mod.name, name, length) != 0
-		   || (mod.name[length] != '\0' && strcmp(mod.name + length, ".bin") != 0)) {
-			continue;
+		const struct module *mod = &mods[i];
+		if(mod->type == 'o' && mod->data && strncmp(mod->name, name, length) == 0
+		   && (mod->name[length] == '\0' || strcmp(mod->name + length, ".bin") == 0)) {
+			return start_file(auth_cap, mod->name, mod->data, mod->size, user);
 		}
-		mod.cap = load_elf_exec(mod.name, mod.data, mod.size);
-		if(!mod.cap.id) {
-			return false;
-		}
-		struct {
-			auth_packet header;
-			auth_add_program program;
-		} add = { { AUTH_ADD_PROGRAM, sizeof(add.program) }, { user } };
-		// (auth has to know whose it is before it can say anything)
-		bool ok = send_about(auth_cap, &mod, &add, sizeof(add))
-			&& process_thread_create(mod.cap, ((const Elf_Ehdr *)mod.data)->e_entry, 0x0);
-		cap_destroy(mod.cap); // (it lasts as long as its threads)
-		return ok;
 	}
-	return false;
+	size_t size;
+	char *data = (length > 0) ? vfs_load(name, &size, PROGRAM_MAX) : NULL;
+	if(!data) {
+		return false;
+	}
+	bool ok = start_file(auth_cap, name, data, size, user);
+	bunalloc((pointer)data, size);
+	return ok;
 }
 
 // Start programs for whoever asks
 static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 {
+	auth_use(auth_cap);
 	while(1) {
+		// (some can come while we wait for something else from auth)
+		for(auth_service_cap kept; auth_kept_client(&kept); ) {
+			add_client(kept.cap, kept.user);
+		}
 		union {
 			auth_packet header;
 			char client[sizeof(auth_packet) + sizeof(auth_service_cap)];
@@ -248,7 +268,7 @@ static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 			// The console and so on can say who it's for: they've no user of their own
 			u32 user = (client->user != 0) ? client->user : p.start.user;
 			p.start.ok = user != 0 && start(mods, mod_count, auth_cap, p.start.name, user);
-			printf("LOADER: %s '%s' for user %u\n", p.start.ok ? "started" : "didn't find", p.start.name, (unsigned)user);
+			printf("LOADER: %s '%s' for user %u\n", p.start.ok ? "started" : "couldn't start", p.start.name, (unsigned)user);
 			if(!ipc_reply(from, &p, sizeof(p.start), NULL, 0)) {
 				printf("LOADER: couldn't answer\n");
 			}

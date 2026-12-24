@@ -15,7 +15,7 @@ CFLAGS += $(LIBC_CFLAGS)
 include $(BUILD_HELPERS)/Makefile.common
 
 # (each can need the others)
-LIBS := $(STAGING)/lib/libuser.a $(STAGING)/lib/libc.a $(shell $(GCC) -print-libgcc-file-name)
+LIBS := $(STAGING)/lib/libvfs.a $(STAGING)/lib/libauth.a $(STAGING)/lib/libuser.a $(STAGING)/lib/libc.a $(shell $(GCC) -print-libgcc-file-name)
 
 loader.elf: $(OBJECTS) $(STAGING)/lib/start.o $(LIBS) user.ld
 	@echo Linking $(@)...
