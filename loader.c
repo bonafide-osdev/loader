@@ -202,16 +202,18 @@ static struct client *find_client(cap_id cap)
 
 // What a program's given when it starts
 struct arguments {
-	const char *text; // (each is ended by a 0)
+	const char *text; // (each is ended by a 0: see loader_start's)
 	size_t length;
-	size_t count;
+	size_t count, variables;
+	u32 pid;
 };
 
 // Put its arguments in a process, at this address: see extra/program_io.h. connection is its cap for whoever
-// started it, or 0
-static bool give_arguments(cap_id process, pointer where, const struct arguments *a, u32 connection)
+// started it, or 0, and signals the same
+static bool give_arguments(cap_id process, pointer where, const struct arguments *a, u32 connection, u32 signals)
 {
-	const size_t numbers = 1 + a->count + 1 + 1 + 2 + 2;
+	const size_t strings = a->count + a->variables + 2;
+	const size_t numbers = 1 + a->count + 1 + a->variables + 1 + 5 * 2 + 2;
 	const size_t size = PAGE_ROUND(numbers * sizeof(pointer) + a->length);
 	pointer *block = balloc(size);
 	if(!block) {
@@ -220,15 +222,31 @@ static bool give_arguments(cap_id process, pointer where, const struct arguments
 	pointer *next = block, text = where + numbers * sizeof(pointer);
 	memcpy(block + numbers, a->text, a->length);
 	*next++ = a->count;
-	for(size_t i = 0, at = 0; i < a->count; i++) {
+	size_t at = 0;
+	for(size_t i = 0; i < strings; i++) {
+		if(i == a->count) {
+			*next++ = 0;
+		}
+		if(i == a->count + a->variables) { // (after those are the directory, and the files)
+			*next++ = 0;
+			*next++ = PROGRAM_DIRECTORY;
+		}
+		if(i == strings - 1) {
+			if(a->text[at] == '\0') {
+				break;
+			}
+			*next++ = PROGRAM_FILES;
+		}
 		*next++ = text + at;
 		at += strlen(a->text + at) + 1;
 	}
-	*next++ = 0;
-	*next++ = 0; // (there's no environment)
+	*next++ = PROGRAM_ID;
+	*next++ = a->pid;
 	if(connection != 0) {
 		*next++ = PROGRAM_CONNECTION;
 		*next++ = connection;
+		*next++ = PROGRAM_SIGNALS;
+		*next++ = signals;
 	}
 	*next++ = 0;
 	*next++ = 0;
@@ -238,7 +256,7 @@ static bool give_arguments(cap_id process, pointer where, const struct arguments
 }
 
 // Start a program for a user, from its file. (path: where that is, if it's on a disk.) If ours isn't NULL,
-// it gets a cap for the program, and then its process, which can be given to whoever asked
+// it gets a cap for the program, one for its signals, and then its process, which can be given to whoever asked
 static bool start_file(cap_id auth_cap, const char *name, const char *data, size_t size, const char *path, u32 user, u32 machine,
 	const struct arguments *arguments, cap_id *ours)
 {
@@ -253,17 +271,22 @@ static bool start_file(cap_id auth_cap, const char *name, const char *data, size
 		auth_add_program program;
 	} add = { { AUTH_ADD_PROGRAM, sizeof(add.program) }, { user } };
 	// (auth has to know whose it is before it can say anything)
-	cap_id caps[2] = { NO_CAP, NO_CAP };
+	cap_id caps[2] = { NO_CAP, NO_CAP }, signals[2] = { NO_CAP, NO_CAP };
 	const pointer block = end + PAGE_SIZE; // (with a page between them that isn't there)
-	bool ok = (ours == NULL || create_cap(mod.cap, caps)) && give_arguments(mod.cap, block, arguments, caps[1].id)
+	bool ok = (ours == NULL || (create_cap(mod.cap, caps) && create_cap(mod.cap, signals)))
+		&& give_arguments(mod.cap, block, arguments, caps[1].id, signals[1].id)
 		&& send_about(auth_cap, &mod, &add, sizeof(add)) && process_thread_create(mod.cap, ehdr->e_entry, block);
 	if(ok && ours != NULL) {
 		ours[0] = caps[0];
-		ours[1] = mod.cap;
+		ours[1] = signals[0];
+		ours[2] = mod.cap;
 		return true;
 	}
 	if(caps[0].id) {
 		cap_destroy(caps[0]);
+	}
+	if(signals[0].id) {
+		cap_destroy(signals[0]);
 	}
 	cap_destroy(mod.cap); // (it lasts as long as its threads)
 	return ok;
@@ -296,18 +319,21 @@ static bool start(const struct module *mods, size_t mod_count, cap_id auth_cap, 
 static bool check_arguments(const loader_start *start, size_t size)
 {
 	size_t count = 0;
-	if(size < sizeof(*start) || start->length != size - sizeof(*start) || start->length > LOADER_ARGUMENTS_MAX) {
+	if(size < sizeof(*start) || start->length != size - sizeof(*start) || start->length > LOADER_TEXT_MAX) {
 		return false;
 	}
 	for(size_t i = 0; i < start->length; i++) {
-		count += (start->arguments[i] == '\0');
+		count += (start->text[i] == '\0');
 	}
-	return count == start->count && (start->length == 0 || start->arguments[start->length - 1] == '\0');
+	// (each number is checked first, as their sum could go around)
+	return start->count <= start->length && start->variables <= start->length && count == start->count + start->variables + 2
+		&& start->text[start->length - 1] == '\0';
 }
 
 // Start programs for whoever asks
 static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 {
+	u32 last_pid = 1; // (that's what started at boot)
 	auth_use(auth_cap);
 	while(1) {
 		// (some can come while we wait for something else from auth)
@@ -318,7 +344,7 @@ static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 			auth_packet header;
 			char client[sizeof(auth_packet) + sizeof(auth_service_cap)];
 			loader_start start;
-			char space[sizeof(loader_start) + LOADER_ARGUMENTS_MAX];
+			char space[sizeof(loader_start) + LOADER_TEXT_MAX];
 		} p;
 		cap_id from = { CAP_ALL }, cap = { 0 };
 		size_t size = ipc_recv(&from, &p, sizeof(p), &cap, 1, true);
@@ -341,19 +367,27 @@ static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 			p.start.name[sizeof(p.start.name) - 1] = '\0';
 			// The console and so on can say who it's for: they've no user of their own
 			u32 user = (client->user != 0) ? client->user : p.start.user;
-			struct arguments a = { p.start.arguments, p.start.length, p.start.count };
-			if(a.count == 0) {
-				a = (struct arguments){ p.start.name, strlen(p.start.name) + 1, 1 };
+			struct arguments a = { p.start.text, p.start.length, p.start.count, p.start.variables, ++last_pid };
+			static char with_name[sizeof(p.start.name) + LOADER_TEXT_MAX];
+			if(a.count == 0) { // (its name is the first)
+				const size_t extra = strlen(p.start.name) + 1;
+				memcpy(with_name, p.start.name, extra);
+				memcpy(with_name + extra, a.text, a.length);
+				a.text = with_name;
+				a.length += extra;
+				a.count = 1;
 			}
-			cap_id ours[2] = { NO_CAP, NO_CAP };
+			cap_id ours[3] = { NO_CAP, NO_CAP, NO_CAP };
+			p.start.pid = a.pid;
 			p.start.ok = user != 0 && start(mods, mod_count, auth_cap, p.start.name, user, p.start.host, &a, p.start.connect ? ours : NULL);
 			p.start.data_length = sizeof(p.start) - sizeof(auth_packet);
 			printf("LOADER: %s '%s' for user %u%s\n", p.start.ok ? "started" : "couldn't start", p.start.name, (unsigned)user,
 				p.start.host ? " on another machine" : "");
-			if(!ipc_reply(from, &p, sizeof(p.start), ours, ours[0].id ? 2 : 0)) {
+			if(!ipc_reply(from, &p, sizeof(p.start), ours, ours[0].id ? 3 : 0)) {
 				if(ours[0].id) {
 					cap_destroy(ours[0]);
 					cap_destroy(ours[1]);
+					cap_destroy(ours[2]);
 				}
 				printf("LOADER: couldn't answer\n");
 			}
