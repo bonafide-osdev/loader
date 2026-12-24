@@ -226,6 +226,7 @@ static bool start(const struct module *mods, size_t mod_count, cap_id auth_cap, 
 		}
 	}
 	size_t size;
+	vfs_for_user(user); // (it's their path)
 	char *data = (length > 0) ? vfs_load(name, &size, PROGRAM_MAX) : NULL;
 	if(!data) {
 		return false;
