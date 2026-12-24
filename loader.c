@@ -11,6 +11,7 @@
 #include "stdlib.h"
 #include "extra/diag.h"
 #include "auth/auth.h"
+#include "loader/start.h"
 #include "devmgr/devmgr.h"
 
 #include "loader.h"
@@ -83,6 +84,7 @@ static cap_id load_elf_exec(const char *name, const char *image, size_t size){
 struct module {
 	char name[24];
 	char type; // who to tell about it: 'a' is auth, 'd' is devmgr, 's' is for a shared library, and 0 is nobody
+	           // ('o' is optional: it isn't started until someone asks)
 	const char *data;
 	size_t size;
 	cap_id cap; // for its process, if it could be loaded
@@ -144,18 +146,114 @@ static cap_id find_program(const struct module *mods, size_t mod_count, const ch
 	return NO_CAP;
 }
 
-// Tell someone about the programs of a type
-static void tell(const struct module *mods, size_t mod_count, const char *who, char type,
+// Tell someone about the programs of a type. Returns the cap to talk to them with
+static cap_id tell(const struct module *mods, size_t mod_count, const char *who, char type,
 	bool (*add)(cap_id, const struct module *))
 {
 	cap_id cap = find_program(mods, mod_count, who);
 	if(!cap.id) {
 		printf("%s NOT FOUND\n", who);
-		return;
+		return cap;
 	}
 	for(size_t i = 0; i < mod_count; i++) {
 		if(mods[i].cap.id && mods[i].type == type && !add(cap, &mods[i])) {
 			printf("Couldn't tell %s about %s\n", who, mods[i].name);
+		}
+	}
+	return cap;
+}
+
+// A program that's asked us for something, and which user it was then
+struct client {
+	cap_id cap;
+	u32 user;
+};
+static struct client *clients = NULL;
+static size_t client_count = 0;
+
+static void add_client(cap_id cap, u32 user)
+{
+	struct client *more = realloc(clients, sizeof(struct client) * (client_count + 1));
+	if(!more) {
+		printf("LOADER: no memory for a client\n");
+		cap_destroy(cap);
+		return;
+	}
+	clients = more;
+	clients[client_count++] = (struct client){ cap, user };
+}
+
+static struct client *find_client(cap_id cap)
+{
+	for(size_t i = 0; i < client_count; i++) {
+		if(clients[i].cap.id == cap.id) {
+			return &clients[i];
+		}
+	}
+	return NULL;
+}
+
+// Start one of the optional programs, for a user
+static bool start(const struct module *mods, size_t mod_count, cap_id auth_cap, const char *name, u32 user)
+{
+	const size_t length = strlen(name);
+	for(size_t i = 0; i < mod_count; i++) {
+		struct module mod = mods[i];
+		if(mod.type != 'o' || !mod.data || strncmp(mod.name, name, length) != 0
+		   || (mod.name[length] != '\0' && strcmp(mod.name + length, ".bin") != 0)) {
+			continue;
+		}
+		mod.cap = load_elf_exec(mod.name, mod.data, mod.size);
+		if(!mod.cap.id) {
+			return false;
+		}
+		struct {
+			auth_packet header;
+			auth_add_program program;
+		} add = { { AUTH_ADD_PROGRAM, sizeof(add.program) }, { user } };
+		// (auth has to know whose it is before it can say anything)
+		bool ok = send_about(auth_cap, &mod, &add, sizeof(add))
+			&& process_thread_create(mod.cap, ((const Elf_Ehdr *)mod.data)->e_entry, 0x0);
+		cap_destroy(mod.cap); // (it lasts as long as its threads)
+		return ok;
+	}
+	return false;
+}
+
+// Start programs for whoever asks
+static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
+{
+	while(1) {
+		union {
+			auth_packet header;
+			char client[sizeof(auth_packet) + sizeof(auth_service_cap)];
+			loader_start start;
+		} p;
+		cap_id from = { CAP_ALL }, cap = { 0 };
+		size_t size = ipc_recv(&from, &p, sizeof(p), &cap, 1, true);
+		struct client *client = find_client(from);
+		if(size == 0) {
+			if(client != NULL) { // (it's gone)
+				*client = clients[--client_count];
+			}
+			yield(); // (NPM's doesn't wait)
+		} else if(from.id == auth_cap.id) {
+			if(size == sizeof(p.client) && p.header.type == AUTH_SERVICE_CAP) {
+				auth_service_cap asc;
+				memcpy(&asc, p.header.data, sizeof(asc));
+				add_client(asc.cap, asc.user);
+			}
+		} else if(client != NULL && size == sizeof(p.start) && p.header.type == LOADER_START) {
+			p.start.name[sizeof(p.start.name) - 1] = '\0';
+			// The console and so on can say who it's for: they've no user of their own
+			u32 user = (client->user != 0) ? client->user : p.start.user;
+			p.start.ok = user != 0 && start(mods, mod_count, auth_cap, p.start.name, user);
+			printf("LOADER: %s '%s' for user %u\n", p.start.ok ? "started" : "didn't find", p.start.name, (unsigned)user);
+			if(!ipc_reply(from, &p, sizeof(p.start), NULL, 0)) {
+				printf("LOADER: couldn't answer\n");
+			}
+		} else {
+			printf("LOADER: an unknown request 0x%x (%u bytes) from 0x%x\n", (unsigned)p.header.type, (unsigned)size, (unsigned)from.id);
 		}
 	}
 }
@@ -204,6 +302,10 @@ int main(void)
 		if(!mod->data || mod->type == 's') {
 			continue;
 		}
+		if(mod->type == 'o') {
+			printf("%s is optional\n", mod->name); // (its file stays here too)
+			continue;
+		}
 		const Elf_Ehdr *ehdr = (const Elf_Ehdr *)mod->data;
 		if(mod->size >= sizeof(Elf_Ehdr) && memcmp(ehdr->e_ident, "\177ELF", 4) == 0 && ehdr->e_type == ET_EXEC) {
 			/* Probably an executable, run run run! */
@@ -220,7 +322,7 @@ int main(void)
 		mod->data = NULL;
 	}
 	// now we find auth and devmgr, and tell them what's there
-	tell(mods, mod_count, "auth.bin", 'a', add_service);
+	cap_id auth_cap = tell(mods, mod_count, "auth.bin", 'a', add_service);
 	tell(mods, mod_count, "devmgr.bin", 'd', add_driver);
 	// ping talks to pong, if they're both there
 	cap_id ping = find_program(mods, mod_count, "ping.bin");
@@ -236,5 +338,14 @@ int main(void)
 			printf("Couldn't start %s\n", mods[i].name);
 		}
 	}
-	return 0;
+	// Nothing needs these now. (The programs last as long as their threads)
+	for(size_t i = 0; i < mod_count; i++) {
+		if(mods[i].cap.id) {
+			cap_destroy(mods[i].cap);
+		}
+	}
+	if(!auth_cap.id) {
+		return 1;
+	}
+	serve(mods, mod_count, auth_cap);
 }
