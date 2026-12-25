@@ -256,9 +256,10 @@ static bool give_arguments(cap_id process, pointer where, const struct arguments
 }
 
 // Start a program for a user, from its file. (path: where that is, if it's on a disk.) If ours isn't NULL,
-// it gets a cap for the program, one for its signals, and then its process, which can be given to whoever asked
+// it gets a cap for the program, one for its signals (or none, if it doesn't connect), and then its process, which can be
+// given to whoever asked
 static bool start_file(cap_id auth_cap, const char *name, const char *data, size_t size, const char *path, u32 user, u32 machine,
-	const struct arguments *arguments, cap_id *ours)
+	const struct arguments *arguments, bool connect, cap_id *ours)
 {
 	pointer end;
 	const Elf_Ehdr *ehdr = (const Elf_Ehdr *)data;
@@ -273,7 +274,7 @@ static bool start_file(cap_id auth_cap, const char *name, const char *data, size
 	// (auth has to know whose it is before it can say anything)
 	cap_id caps[2] = { NO_CAP, NO_CAP }, signals[2] = { NO_CAP, NO_CAP };
 	const pointer block = end + PAGE_SIZE; // (with a page between them that isn't there)
-	bool ok = (ours == NULL || (create_cap(mod.cap, caps) && create_cap(mod.cap, signals)))
+	bool ok = (!connect || (create_cap(mod.cap, caps) && create_cap(mod.cap, signals)))
 		&& give_arguments(mod.cap, block, arguments, caps[1].id, signals[1].id)
 		&& send_about(auth_cap, &mod, &add, sizeof(add)) && process_thread_create(mod.cap, ehdr->e_entry, block);
 	if(ok && ours != NULL) {
@@ -294,7 +295,7 @@ static bool start_file(cap_id auth_cap, const char *name, const char *data, size
 
 // Start one of the optional programs, or one from a disk
 static bool start(const struct module *mods, size_t mod_count, cap_id auth_cap, const char *name, u32 user, u32 machine,
-	const struct arguments *arguments, cap_id *ours)
+	const struct arguments *arguments, bool connect, cap_id *ours)
 {
 	const size_t length = strlen(name);
 	vfs_for_user(user); // (the paths of the program, and its libraries, are theirs)
@@ -302,7 +303,7 @@ static bool start(const struct module *mods, size_t mod_count, cap_id auth_cap, 
 		const struct module *mod = &mods[i];
 		if(mod->type == 'o' && mod->data && strncmp(mod->name, name, length) == 0
 		   && (mod->name[length] == '\0' || strcmp(mod->name + length, ".bin") == 0)) {
-			return start_file(auth_cap, mod->name, mod->data, mod->size, NULL, user, machine, arguments, ours);
+			return start_file(auth_cap, mod->name, mod->data, mod->size, NULL, user, machine, arguments, connect, ours);
 		}
 	}
 	size_t size;
@@ -310,7 +311,7 @@ static bool start(const struct module *mods, size_t mod_count, cap_id auth_cap, 
 	if(!data) {
 		return false;
 	}
-	bool ok = start_file(auth_cap, name, data, size, name, user, machine, arguments, ours);
+	bool ok = start_file(auth_cap, name, data, size, name, user, machine, arguments, connect, ours);
 	bunalloc((pointer)data, size);
 	return ok;
 }
@@ -379,15 +380,17 @@ static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 			}
 			cap_id ours[3] = { NO_CAP, NO_CAP, NO_CAP };
 			p.start.pid = a.pid;
-			p.start.ok = user != 0 && start(mods, mod_count, auth_cap, p.start.name, user, p.start.host, &a, p.start.connect ? ours : NULL);
+			const bool connect = p.start.connect;
+			p.start.ok = user != 0 && start(mods, mod_count, auth_cap, p.start.name, user, p.start.host, &a, connect,
+				(connect || p.start.process) ? ours : NULL);
 			p.start.data_length = sizeof(p.start) - sizeof(auth_packet);
 			printf("LOADER: %s '%s' for user %u%s\n", p.start.ok ? "started" : "couldn't start", p.start.name, (unsigned)user,
 				p.start.host ? " on another machine" : "");
-			if(!ipc_reply(from, &p, sizeof(p.start), ours, ours[0].id ? 3 : 0)) {
-				if(ours[0].id) {
-					cap_destroy(ours[0]);
-					cap_destroy(ours[1]);
-					cap_destroy(ours[2]);
+			// (its process is the last. They're all there, or that's the only one)
+			const size_t count = connect ? 3 : 1, first = 3 - count;
+			if(!ipc_reply(from, &p, sizeof(p.start), &ours[first], ours[2].id ? count : 0)) {
+				for(size_t i = first; i < 3 && ours[2].id; i++) {
+					cap_destroy(ours[i]);
 				}
 				printf("LOADER: couldn't answer\n");
 			}
