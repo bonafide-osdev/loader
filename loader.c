@@ -44,7 +44,11 @@ static cap_id make_process(const struct object *objects, size_t count, u32 machi
 	for(size_t i = 0; i < count; i++){
 		for(size_t j = 0; j < objects[i].segments; j++){
 			const struct segment *s = &objects[i].segment[j];
-			bool (*map)(cap_id, pointer, pointer, size_t) = writable(&objects[i], s) ? process_map : process_map_read_only;
+			bool written = writable(&objects[i], s);
+			if(written && (s->phdr->p_flags & PF_X)){ // (it's from before lib's elf.ld kept them apart)
+				printf("Warning: its code and data share a page, so it can't run on AMD64\n");
+			}
+			bool (*map)(cap_id, pointer, pointer, size_t) = written ? process_map : process_map_read_only;
 			if(!map(c, objects[i].base + s->start, (pointer)s->data, s->size)){
 				printf("process_map failed\n");
 				cap_destroy(c);

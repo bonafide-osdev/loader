@@ -12,6 +12,9 @@ SECTIONS
   .rodata         : {
     *(.rodata*)
   }
+  /* (nothing can write to the pages before this) */
+  . = ALIGN(0x1000);
+  _data_start = .;
   .data           :
   {
     /* C++ constructors and destructors, which libc's startup code runs (as in
