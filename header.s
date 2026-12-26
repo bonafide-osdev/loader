@@ -18,3 +18,5 @@ extern _end
 address _end		;	# BSS end
 extern _start
 address _start	;	# Entry point
+extern _data_start
+address _data_start ;	# The first page that's written to (MM needs it)
