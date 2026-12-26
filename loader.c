@@ -174,6 +174,8 @@ static cap_id tell(const struct module *mods, size_t mod_count, const char *who,
 struct client {
 	cap_id cap;
 	u32 user;
+	char *text; // what LOADER_MORE has brought for the next program that it starts
+	size_t length;
 };
 static struct client *clients = NULL;
 static size_t client_count = 0;
@@ -187,7 +189,7 @@ static void add_client(cap_id cap, u32 user)
 		return;
 	}
 	clients = more;
-	clients[client_count++] = (struct client){ cap, user };
+	clients[client_count++] = (struct client){ .cap = cap, .user = user };
 }
 
 static struct client *find_client(cap_id cap)
@@ -198,6 +200,26 @@ static struct client *find_client(cap_id cap)
 		}
 	}
 	return NULL;
+}
+
+static void forget_text(struct client *client)
+{
+	free(client->text);
+	client->text = NULL;
+	client->length = 0;
+}
+
+static bool add_text(struct client *client, const char *text, size_t length)
+{
+	char *more = (length <= LOADER_TEXT_ALL - client->length) ? realloc(client->text, client->length + length) : NULL;
+	if(!more) {
+		forget_text(client);
+		return false;
+	}
+	memcpy(more + client->length, text, length);
+	client->text = more;
+	client->length += length;
+	return true;
 }
 
 // What a program's given when it starts
@@ -317,18 +339,15 @@ static bool start(const struct module *mods, size_t mod_count, cap_id auth_cap, 
 }
 
 // Are the arguments what they say they are ?
-static bool check_arguments(const loader_start *start, size_t size)
+static bool check_arguments(const struct arguments *a)
 {
 	size_t count = 0;
-	if(size < sizeof(*start) || start->length != size - sizeof(*start) || start->length > LOADER_TEXT_MAX) {
-		return false;
-	}
-	for(size_t i = 0; i < start->length; i++) {
-		count += (start->text[i] == '\0');
+	for(size_t i = 0; i < a->length; i++) {
+		count += (a->text[i] == '\0');
 	}
 	// (each number is checked first, as their sum could go around)
-	return start->count <= start->length && start->variables <= start->length && count == start->count + start->variables + 2
-		&& start->text[start->length - 1] == '\0';
+	return a->count <= a->length && a->variables <= a->length && count == a->count + a->variables + 2
+		&& a->text[a->length - 1] == '\0';
 }
 
 // Start programs for whoever asks
@@ -345,6 +364,7 @@ static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 			auth_packet header;
 			char client[sizeof(auth_packet) + sizeof(auth_service_cap)];
 			loader_start start;
+			loader_more more;
 			char space[sizeof(loader_start) + LOADER_TEXT_MAX];
 		} p;
 		cap_id from = { CAP_ALL }, cap = { 0 };
@@ -352,6 +372,7 @@ static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 		struct client *client = find_client(from);
 		if(size == 0) {
 			if(client != NULL) {
+				forget_text(client);
 				*client = clients[--client_count];
 			}
 			if(from.id != CAP_ALL) {
@@ -364,25 +385,44 @@ static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 				memcpy(&asc, p.header.data, sizeof(asc));
 				add_client(asc.cap, asc.user);
 			}
-		} else if(client != NULL && size >= sizeof(p.header) && p.header.type == LOADER_START && check_arguments(&p.start, size)) {
+		} else if(client != NULL && size >= sizeof(p.header) && p.header.type == LOADER_MORE && size > sizeof(p.more)) {
+			p.more.ok = add_text(client, p.more.text, size - sizeof(p.more));
+			p.more.data_length = sizeof(p.more) - sizeof(auth_packet);
+			if(!ipc_reply(from, &p, sizeof(p.more), NULL, 0)) {
+				printf("LOADER: couldn't answer\n");
+			}
+		} else if(client != NULL && size >= sizeof(p.start) && p.header.type == LOADER_START && p.start.length == size - sizeof(p.start)) {
 			p.start.name[sizeof(p.start.name) - 1] = '\0';
 			// The console and so on can say who it's for: they've no user of their own
 			u32 user = (client->user != 0) ? client->user : p.start.user;
 			struct arguments a = { p.start.text, p.start.length, p.start.count, p.start.variables, ++last_pid };
-			static char with_name[sizeof(p.start.name) + LOADER_TEXT_MAX];
-			if(a.count == 0) { // (its name is the first)
+			bool good = true;
+			if(client->length > 0) { // (the rest came first)
+				good = add_text(client, p.start.text, p.start.length);
+				a.text = client->text;
+				a.length = client->length;
+			}
+			good = good && check_arguments(&a);
+			char *with_name = NULL;
+			if(good && a.count == 0) { // (its name is the first)
 				const size_t extra = strlen(p.start.name) + 1;
-				memcpy(with_name, p.start.name, extra);
-				memcpy(with_name + extra, a.text, a.length);
-				a.text = with_name;
-				a.length += extra;
-				a.count = 1;
+				with_name = malloc(extra + a.length);
+				good = (with_name != NULL);
+				if(good) {
+					memcpy(with_name, p.start.name, extra);
+					memcpy(with_name + extra, a.text, a.length);
+					a.text = with_name;
+					a.length += extra;
+					a.count = 1;
+				}
 			}
 			cap_id ours[3] = { NO_CAP, NO_CAP, NO_CAP };
 			p.start.pid = a.pid;
 			const bool connect = p.start.connect;
-			p.start.ok = user != 0 && start(mods, mod_count, auth_cap, p.start.name, user, p.start.host, &a, connect,
+			p.start.ok = good && user != 0 && start(mods, mod_count, auth_cap, p.start.name, user, p.start.host, &a, connect,
 				(connect || p.start.process) ? ours : NULL);
+			free(with_name);
+			forget_text(client);
 			p.start.data_length = sizeof(p.start) - sizeof(auth_packet);
 			printf("LOADER: %s '%s' for user %u%s\n", p.start.ok ? "started" : "couldn't start", p.start.name, (unsigned)user,
 				p.start.host ? " on another machine" : "");
