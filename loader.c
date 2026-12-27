@@ -91,7 +91,8 @@ struct module {
 	           // ('o' is optional: it isn't started until someone asks)
 	const char *data;
 	size_t size;
-	cap_id cap; // for its process, if it could be loaded
+	cap_id cap; // for its process, if it could be loaded. (A driver's is kept, so that it can be ended, and
+	            // nothing gets its memory until its devices have stopped)
 	pointer entry; // where it starts
 };
 
@@ -354,8 +355,63 @@ static bool check_arguments(const struct arguments *a)
 		&& a->text[a->length - 1] == '\0';
 }
 
+static bool load_module(struct module *mod)
+{
+	const Elf_Ehdr *ehdr = (const Elf_Ehdr *)mod->data;
+	pointer end; // (they aren't given anything)
+	printf("loading %s\n", mod->name);
+	mod->cap = load_elf_exec(mod->name, mod->data, mod->size, NULL, false, 0, &end);
+	mod->entry = ehdr->e_entry;
+	if(!mod->cap.id) {
+		printf("Couldn't load it\n");
+	}
+	return mod->cap.id != 0;
+}
+
+// The driver whose process this is, or that has this name
+static struct module *find_driver(struct module *mods, size_t mod_count, cap_id cap, const char *name)
+{
+	for(size_t i = 0; i < mod_count; i++) {
+		if(mods[i].type == 'd' && mods[i].data && (name ? strcmp(mods[i].name, name) == 0 : mods[i].cap.id == cap.id)) {
+			return &mods[i];
+		}
+	}
+	return NULL;
+}
+
+// devmgr has decided what happens to a driver
+static void driver_over(struct module *mods, size_t mod_count, cap_id devmgr_cap, devmgr_driver_over *ddo)
+{
+	ddo->name[sizeof(ddo->name) - 1] = '\0';
+	struct module *mod = find_driver(mods, mod_count, NO_CAP, ddo->name);
+	if(mod && mod->cap.id && ddo->what == devmgr_over_end) {
+		process_destroy(mod->cap); // (devmgr finds out when it's ended, as it does for any other reason)
+		return;
+	}
+	if(mod && mod->cap.id) {
+		process_destroy(mod->cap); // (it has ended, as far as devmgr knows)
+		cap_destroy(mod->cap);
+		mod->cap = NO_CAP;
+	}
+	if(ddo->what != devmgr_over_again) {
+		return;
+	}
+	if(mod && load_module(mod)) {
+		// (in this order, so that devmgr knows about it first)
+		if(add_driver(devmgr_cap, mod) && process_thread_create(mod->cap, mod->entry, 0x0)) {
+			return;
+		}
+		cap_destroy(mod->cap);
+		mod->cap = NO_CAP;
+	}
+	printf("LOADER: couldn't start '%s' again\n", ddo->name);
+	if(!ipc_reply(devmgr_cap, ddo, sizeof(*ddo), NULL, 0)) {
+		printf("LOADER: couldn't tell devmgr\n");
+	}
+}
+
 // Start programs for whoever asks
-static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
+static void serve(struct module *mods, size_t mod_count, cap_id auth_cap, cap_id devmgr_cap)
 {
 	u32 last_pid = 1; // (that's what started at boot)
 	auth_use(auth_cap);
@@ -369,6 +425,7 @@ static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 			char client[sizeof(auth_packet) + sizeof(auth_service_cap)];
 			loader_start start;
 			loader_more more;
+			devmgr_driver_over over;
 			char space[sizeof(loader_start) + LOADER_TEXT_MAX];
 		} p;
 		cap_id from = { CAP_ALL }, cap = { 0 };
@@ -379,7 +436,7 @@ static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 				forget_text(client);
 				*client = clients[--client_count];
 			}
-			if(from.id != CAP_ALL) {
+			if(from.id != CAP_ALL && !find_driver(mods, mod_count, from, NULL)) { // (devmgr says when, for those)
 				cap_destroy(from); // (it's gone, but its cap is ours to free)
 			}
 			yield(); // (NPM's doesn't wait)
@@ -388,6 +445,10 @@ static void serve(const struct module *mods, size_t mod_count, cap_id auth_cap)
 				auth_service_cap asc;
 				memcpy(&asc, p.header.data, sizeof(asc));
 				add_client(asc.cap, asc.user);
+			}
+		} else if(devmgr_cap.id && from.id == devmgr_cap.id) {
+			if(size == sizeof(p.over) && p.header.type == DEVMGR_DRIVER_OVER) {
+				driver_over(mods, mod_count, devmgr_cap, &p.over);
 			}
 		} else if(client != NULL && size >= sizeof(p.header) && p.header.type == LOADER_MORE && size > sizeof(p.more)) {
 			p.more.ok = add_text(client, p.more.text, size - sizeof(p.more));
@@ -495,12 +556,8 @@ int main(void)
 		const Elf_Ehdr *ehdr = (const Elf_Ehdr *)mod->data;
 		if(mod->size >= sizeof(Elf_Ehdr) && memcmp(ehdr->e_ident, "\177ELF", 4) == 0 && ehdr->e_type == ET_EXEC) {
 			/* Probably an executable, run run run! */
-			printf("loading %s\n", mod->name);
-			pointer end; // (they aren't given anything)
-			mod->cap = load_elf_exec(mod->name, mod->data, mod->size, NULL, false, 0, &end);
-			mod->entry = ehdr->e_entry;
-			if(!mod->cap.id) {
-				printf("Couldn't load it\n");
+			if(load_module(mod) && mod->type == 'd') {
+				continue; // (it could need starting again)
 			}
 		} else {
 			printf("%s: Not an elf\n", mod->name);
@@ -510,7 +567,7 @@ int main(void)
 	}
 	// now we find auth and devmgr, and tell them what's there
 	cap_id auth_cap = tell(mods, mod_count, "auth.bin", 'a', add_service);
-	tell(mods, mod_count, "devmgr.bin", 'd', add_driver);
+	cap_id devmgr_cap = tell(mods, mod_count, "devmgr.bin", 'd', add_driver);
 	// ping talks to pong, if they're both there
 	cap_id ping = find_program(mods, mod_count, "ping.bin");
 	cap_id pong = find_program(mods, mod_count, "pong.bin");
@@ -525,14 +582,14 @@ int main(void)
 			printf("Couldn't start %s\n", mods[i].name);
 		}
 	}
-	// Nothing needs these now. (The programs last as long as their threads)
+	// Nothing needs these now, other than the drivers'. (The programs last as long as their threads)
 	for(size_t i = 0; i < mod_count; i++) {
-		if(mods[i].cap.id) {
+		if(mods[i].cap.id && mods[i].type != 'd') {
 			cap_destroy(mods[i].cap);
 		}
 	}
 	if(!auth_cap.id) {
 		return 1;
 	}
-	serve(mods, mod_count, auth_cap);
+	serve(mods, mod_count, auth_cap, devmgr_cap);
 }
