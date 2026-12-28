@@ -89,6 +89,7 @@ struct module {
 	char name[24];
 	char type; // who to tell about it: 'a' is auth, 'd' is devmgr, 's' is for a shared library, and 0 is nobody
 	           // ('o' is optional: it isn't started until someone asks)
+	u32 rights; // RIGHT_*
 	const char *data;
 	size_t size;
 	cap_id cap; // for its process, if it could be loaded. (A driver's is kept, so that it can be ended, and
@@ -96,14 +97,25 @@ struct module {
 	pointer entry; // where it starts
 };
 
-// A module's name can have its type after it ("vfs.bin a")
+// A module's name can have its type after it ("vfs.bin a"), and then what it's allowed to do ("ide.bin dh"). It has no
+// type if that's a '-'
 static void split_name(struct module *mod)
 {
 	char *space = strchr(mod->name, ' ');
 	mod->type = '\0';
-	if(space) {
-		*space = '\0';
-		mod->type = space[1];
+	mod->rights = 0;
+	if(!space) {
+		return;
+	}
+	*space = '\0';
+	mod->type = (space[1] == '-') ? '\0' : space[1];
+	for(const char *r = space + 1; *r && *++r; ) {
+		switch(*r) {
+			case 'h': mod->rights |= RIGHT_HARDWARE; break;
+			case 'm': mod->rights |= RIGHT_MODULES; break;
+			case 'n': mod->rights |= RIGHT_MACHINES; break;
+			default: printf("%s: there's no right called '%c'\n", mod->name, *r);
+		}
 	}
 }
 
@@ -369,8 +381,12 @@ static bool load_module(struct module *mod)
 	mod->entry = ehdr->e_entry;
 	if(!mod->cap.id) {
 		printf("Couldn't load it\n");
+		return false;
 	}
-	return mod->cap.id != 0;
+	if(mod->rights != 0 && !process_allow(mod->cap, mod->rights)) {
+		printf("Couldn't allow it what it needs\n"); // (it finds out what that is)
+	}
+	return true;
 }
 
 // The driver whose process this is, or that has this name
