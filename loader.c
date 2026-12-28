@@ -233,6 +233,7 @@ struct arguments {
 	size_t length;
 	size_t count, variables;
 	u32 pid;
+	bool replaces; // (PROGRAM_REPLACES)
 };
 
 // Put its arguments in a process, at this address: see extra/program_io.h. connection is its cap for whoever
@@ -240,7 +241,7 @@ struct arguments {
 static bool give_arguments(cap_id process, pointer where, const struct arguments *a, u32 connection, u32 signals)
 {
 	const size_t strings = a->count + a->variables + 2;
-	const size_t numbers = 1 + a->count + 1 + a->variables + 1 + 5 * 2 + 2;
+	const size_t numbers = 1 + a->count + 1 + a->variables + 1 + 6 * 2 + 2;
 	const size_t size = PAGE_ROUND(numbers * sizeof(pointer) + a->length);
 	pointer *block = balloc(size);
 	if(!block) {
@@ -274,6 +275,10 @@ static bool give_arguments(cap_id process, pointer where, const struct arguments
 		*next++ = connection;
 		*next++ = PROGRAM_SIGNALS;
 		*next++ = signals;
+	}
+	if(a->replaces) {
+		*next++ = PROGRAM_REPLACES;
+		*next++ = 1;
 	}
 	*next++ = 0;
 	*next++ = 0;
@@ -460,10 +465,11 @@ static void serve(struct module *mods, size_t mod_count, cap_id auth_cap, cap_id
 			p.start.name[sizeof(p.start.name) - 1] = '\0';
 			// The console and so on can say who it's for: they've no user of their own
 			u32 user = (client->user != 0) ? client->user : p.start.user;
-			struct arguments a = { p.start.text, p.start.length, p.start.count, p.start.variables, ++last_pid };
-			bool good = true;
+			struct arguments a = { p.start.text, p.start.length, p.start.count, p.start.variables,
+				p.start.replaces ? p.start.pid : ++last_pid, p.start.replaces };
+			bool good = !a.replaces || (p.start.connect && a.pid > 0 && a.pid <= last_pid);
 			if(client->length > 0) { // (the rest came first)
-				good = add_text(client, p.start.text, p.start.length);
+				good = add_text(client, p.start.text, p.start.length) && good;
 				a.text = client->text;
 				a.length = client->length;
 			}
