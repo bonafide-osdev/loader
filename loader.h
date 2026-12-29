@@ -1,8 +1,7 @@
 //              ---- loader.h ----
 // this source code (making up part of loader)
-// is copyright 2006-2007 ScottNZ LTD, ALL RIGHTS RESERVED
-// is copyright 2006-2007 Henry Harrington, ALL RIGHTS RESERVED
-// this code is covered by the BGL (BFOS Global License)
+// is copyright 2026 Scott Parlane
+// SPDX-License-Identifier: GPL-3.0-only
 
 #ifndef _LOADER_H
 #define _LOADER_H
