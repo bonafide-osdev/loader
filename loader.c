@@ -88,7 +88,7 @@ static cap_id load_elf_exec(const char *name, const char *image, size_t size, co
 struct module {
 	char name[24];
 	char type; // who to tell about it: 'a' is auth, 'd' is devmgr, 's' is for a shared library, and 0 is nobody
-	           // ('o' is optional: it isn't started until someone asks)
+	           // ('o' is optional: it isn't started until someone asks. 'x' isn't a program, but some use it)
 	u32 rights; // RIGHT_*
 	const char *data;
 	size_t size;
@@ -616,7 +616,7 @@ int main(void)
 	/* Looking for runnable processes (ET_EXEC) */
 	for(size_t i = 0; i < mod_count; i++) { // now load em
 		struct module *mod = &mods[i];
-		if(!mod->data || mod->type == 's') {
+		if(!mod->data || mod->type == 's' || mod->type == 'x') {
 			continue;
 		}
 		if(mod->type == 'o') {
