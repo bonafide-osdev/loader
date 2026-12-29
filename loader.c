@@ -400,6 +400,51 @@ static struct module *find_driver(struct module *mods, size_t mod_count, cap_id 
 	return NULL;
 }
 
+// Drivers that have ended, whose devices haven't been reset since. The kernel keeps the memory that it gave them for
+// those until nothing has their caps
+struct ended {
+	struct ended *next;
+	const struct module *mod;
+	cap_id cap;
+};
+static struct ended *all_ended;
+
+static bool has_ended(cap_id cap)
+{
+	for(const struct ended *e = all_ended; e; e = e->next) {
+		if(e->cap.id == cap.id) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void keep_ended(struct module *mod)
+{
+	struct ended *e = malloc(sizeof(*e));
+	if(e) {
+		*e = (struct ended){ .next = all_ended, .mod = mod, .cap = mod->cap };
+		all_ended = e;
+	} else {
+		printf("LOADER: no memory, so %s's is never given back\n", mod->name);
+	}
+	mod->cap = NO_CAP;
+}
+
+static void forget_ended(const struct module *mod)
+{
+	for(struct ended **at = &all_ended; *at; ) {
+		struct ended *e = *at;
+		if(e->mod == mod) {
+			*at = e->next;
+			cap_destroy(e->cap);
+			free(e);
+		} else {
+			at = &e->next;
+		}
+	}
+}
+
 // devmgr has decided what happens to a driver
 static void driver_over(struct module *mods, size_t mod_count, cap_id devmgr_cap, devmgr_driver_over *ddo)
 {
@@ -409,10 +454,13 @@ static void driver_over(struct module *mods, size_t mod_count, cap_id devmgr_cap
 		process_destroy(mod->cap); // (devmgr finds out when it's ended, as it does for any other reason)
 		return;
 	}
+	if(ddo->what == devmgr_over_unused) {
+		forget_ended(mod);
+		return;
+	}
 	if(mod && mod->cap.id) {
 		process_destroy(mod->cap); // (it has ended, as far as devmgr knows)
-		cap_destroy(mod->cap);
-		mod->cap = NO_CAP;
+		keep_ended(mod);
 	}
 	if(ddo->what != devmgr_over_again) {
 		return;
@@ -457,7 +505,7 @@ static void serve(struct module *mods, size_t mod_count, cap_id auth_cap, cap_id
 				forget_text(client);
 				*client = clients[--client_count];
 			}
-			if(from.id != CAP_ALL && !find_driver(mods, mod_count, from, NULL)) { // (devmgr says when, for those)
+			if(from.id != CAP_ALL && !find_driver(mods, mod_count, from, NULL) && !has_ended(from)) { // (devmgr says when, for those)
 				cap_destroy(from); // (it's gone, but its cap is ours to free)
 			}
 			yield(); // (NPM's doesn't wait)
