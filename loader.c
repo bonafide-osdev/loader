@@ -85,6 +85,10 @@ static cap_id load_elf_exec(const char *name, const char *image, size_t size, co
 	return c;
 }
 
+// One that ends more than this often in this long (in 100ths of a second) isn't going to work
+#define MOST_RESTARTS 5
+#define RESTARTS_IN 6000
+
 struct module {
 	char name[24];
 	char type; // who to tell about it: 'a' is auth, 'd' is devmgr, 's' is for a shared library, and 0 is nobody
@@ -95,6 +99,8 @@ struct module {
 	cap_id cap; // for its process, if it could be loaded. (A driver's is kept, so that it can be ended, and
 	            // nothing gets its memory until its devices have stopped)
 	pointer entry; // where it starts
+	bool restarts; // it's started again if it ends (as its rights say. That's for services: devmgr decides about drivers)
+	u64 ended[MOST_RESTARTS]; // when it last did, in 100ths of a second (0: it hasn't)
 };
 
 // A module's name can have its type after it ("vfs.bin a"), and then what it's allowed to do ("ide.bin dh"). It has no
@@ -104,6 +110,7 @@ static void split_name(struct module *mod)
 	char *space = strchr(mod->name, ' ');
 	mod->type = '\0';
 	mod->rights = 0;
+	mod->restarts = false;
 	if(!space) {
 		return;
 	}
@@ -114,6 +121,7 @@ static void split_name(struct module *mod)
 			case 'h': mod->rights |= RIGHT_HARDWARE; break;
 			case 'm': mod->rights |= RIGHT_MODULES; break;
 			case 'n': mod->rights |= RIGHT_MACHINES; break;
+			case 'r': mod->restarts = true; break;
 			default: printf("%s: there's no right called '%c'\n", mod->name, *r);
 		}
 	}
@@ -191,13 +199,14 @@ static cap_id tell(const struct module *mods, size_t mod_count, const char *who,
 struct client {
 	cap_id cap;
 	u32 user;
+	u32 rights; // AUTH_RIGHT_*
 	char *text; // what LOADER_MORE has brought for the next program that it starts
 	size_t length;
 };
 static struct client *clients = NULL;
 static size_t client_count = 0;
 
-static void add_client(cap_id cap, u32 user)
+static void add_client(cap_id cap, u32 user, u32 rights)
 {
 	struct client *more = realloc(clients, sizeof(struct client) * (client_count + 1));
 	if(!more) {
@@ -206,7 +215,7 @@ static void add_client(cap_id cap, u32 user)
 		return;
 	}
 	clients = more;
-	clients[client_count++] = (struct client){ .cap = cap, .user = user };
+	clients[client_count++] = (struct client){ .cap = cap, .user = user, .rights = rights };
 }
 
 static struct client *find_client(cap_id cap)
@@ -479,6 +488,75 @@ static void driver_over(struct module *mods, size_t mod_count, cap_id devmgr_cap
 	}
 }
 
+// The service whose process this is, or that's called this, if it's one that's started again
+static struct module *find_service(struct module *mods, size_t mod_count, cap_id cap, const char *name)
+{
+	const size_t length = name ? strlen(name) : 0;
+	for(size_t i = 0; i < mod_count; i++) {
+		struct module *mod = &mods[i];
+		const bool same = name ? strncmp(mod->name, name, length) == 0 && strcmp(mod->name + length, ".bin") == 0 : mod->cap.id == cap.id;
+		if(mod->restarts && mod->type == 'a' && mod->data && same) {
+			return mod;
+		}
+	}
+	return NULL;
+}
+
+// Has it ended too often to be any use ?
+static bool too_often(struct module *mod)
+{
+	u64 now = 0;
+	get_time(&now);
+	const u64 first = mod->ended[0];
+	memmove(&mod->ended[0], &mod->ended[1], sizeof(mod->ended) - sizeof(mod->ended[0]));
+	mod->ended[MOST_RESTARTS - 1] = now;
+	return first != 0 && now - first < RESTARTS_IN;
+}
+
+static void start_service(cap_id auth_cap, struct module *mod)
+{
+	if(load_module(mod)) {
+		// (in this order, so that auth knows about it first)
+		if(add_service(auth_cap, mod) && process_thread_create(mod->cap, mod->entry, 0x0)) {
+			printf("LOADER: '%s' has been started again\n", mod->name);
+			return;
+		}
+		cap_destroy(mod->cap);
+	}
+	mod->cap = NO_CAP;
+	printf("LOADER: couldn't start '%s' again\n", mod->name);
+}
+
+static void service_over(cap_id auth_cap, struct module *mod)
+{
+	cap_destroy(mod->cap);
+	mod->cap = NO_CAP;
+	if(too_often(mod)) {
+		printf("LOADER: '%s' won't work, so it isn't started again\n", mod->name);
+	} else {
+		start_service(auth_cap, mod);
+	}
+}
+
+// Someone wants that, whatever it's been doing
+static u32 restart_service(struct module *mods, size_t mod_count, cap_id auth_cap, const struct client *client, const char *name)
+{
+	struct module *mod = find_service(mods, mod_count, NO_CAP, name);
+	if(client->user != 0 && !(client->rights & AUTH_RIGHT_DRIVERS)) {
+		return loader_restart_not_allowed;
+	}
+	if(!mod) {
+		return loader_restart_none;
+	}
+	memset(mod->ended, 0, sizeof(mod->ended));
+	if(mod->cap.id != NO_CAP.id) {
+		process_destroy(mod->cap); // (and we hear when it has: see service_over)
+	} else {
+		start_service(auth_cap, mod);
+	}
+	return loader_restart_ok;
+}
+
 // Start programs for whoever asks
 static void serve(struct module *mods, size_t mod_count, cap_id auth_cap, cap_id devmgr_cap)
 {
@@ -487,13 +565,14 @@ static void serve(struct module *mods, size_t mod_count, cap_id auth_cap, cap_id
 	while(1) {
 		// (some can come while we wait for something else from auth)
 		for(auth_service_cap kept; auth_kept_client(&kept); ) {
-			add_client(kept.cap, kept.user);
+			add_client(kept.cap, kept.user, kept.rights);
 		}
 		union {
 			auth_packet header;
 			char client[sizeof(auth_packet) + sizeof(auth_service_cap)];
 			loader_start start;
 			loader_more more;
+			loader_restart restart;
 			devmgr_driver_over over;
 			char space[sizeof(loader_start) + LOADER_TEXT_MAX];
 		} p;
@@ -505,7 +584,10 @@ static void serve(struct module *mods, size_t mod_count, cap_id auth_cap, cap_id
 				forget_text(client);
 				*client = clients[--client_count];
 			}
-			if(from.id != CAP_ALL && !find_driver(mods, mod_count, from, NULL) && !has_ended(from)) { // (devmgr says when, for those)
+			struct module *service = (from.id != CAP_ALL) ? find_service(mods, mod_count, from, NULL) : NULL;
+			if(service != NULL) {
+				service_over(auth_cap, service);
+			} else if(from.id != CAP_ALL && !find_driver(mods, mod_count, from, NULL) && !has_ended(from)) { // (devmgr says when, for those)
 				cap_destroy(from); // (it's gone, but its cap is ours to free)
 			}
 			yield(); // (NPM's doesn't wait)
@@ -513,7 +595,7 @@ static void serve(struct module *mods, size_t mod_count, cap_id auth_cap, cap_id
 			if(size == sizeof(p.client) && p.header.type == AUTH_SERVICE_CAP) {
 				auth_service_cap asc;
 				memcpy(&asc, p.header.data, sizeof(asc));
-				add_client(asc.cap, asc.user);
+				add_client(asc.cap, asc.user, asc.rights);
 			}
 		} else if(devmgr_cap.id && from.id == devmgr_cap.id) {
 			if(size == sizeof(p.over) && p.header.type == DEVMGR_DRIVER_OVER) {
@@ -523,6 +605,12 @@ static void serve(struct module *mods, size_t mod_count, cap_id auth_cap, cap_id
 			p.more.ok = add_text(client, p.more.text, size - sizeof(p.more));
 			p.more.data_length = sizeof(p.more) - sizeof(auth_packet);
 			if(!ipc_reply(from, &p, sizeof(p.more), NULL, 0)) {
+				printf("LOADER: couldn't answer\n");
+			}
+		} else if(client != NULL && size == sizeof(p.restart) && p.header.type == LOADER_RESTART) {
+			p.restart.name[sizeof(p.restart.name) - 1] = '\0';
+			p.restart.answer = restart_service(mods, mod_count, auth_cap, client, p.restart.name);
+			if(!ipc_reply(from, &p, sizeof(p.restart), NULL, 0)) {
 				printf("LOADER: couldn't answer\n");
 			}
 		} else if(client != NULL && size >= sizeof(p.start) && p.header.type == LOADER_START && p.start.length == size - sizeof(p.start)) {
@@ -626,7 +714,7 @@ int main(void)
 		const Elf_Ehdr *ehdr = (const Elf_Ehdr *)mod->data;
 		if(mod->size >= sizeof(Elf_Ehdr) && memcmp(ehdr->e_ident, "\177ELF", 4) == 0 && ehdr->e_type == ET_EXEC) {
 			/* Probably an executable, run run run! */
-			if(load_module(mod) && mod->type == 'd') {
+			if(load_module(mod) && (mod->type == 'd' || (mod->type == 'a' && mod->restarts))) {
 				continue; // (it could need starting again)
 			}
 		} else {
@@ -652,9 +740,9 @@ int main(void)
 			printf("Couldn't start %s\n", mods[i].name);
 		}
 	}
-	// Nothing needs these now, other than the drivers'. (The programs last as long as their threads)
+	// Nothing needs these now, other than the drivers' and those of what's started again. (The programs last as long as their threads)
 	for(size_t i = 0; i < mod_count; i++) {
-		if(mods[i].cap.id && mods[i].type != 'd') {
+		if(mods[i].cap.id && mods[i].type != 'd' && !(mods[i].type == 'a' && mods[i].restarts)) {
 			cap_destroy(mods[i].cap);
 		}
 	}
